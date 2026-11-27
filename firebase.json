@@ -1,0 +1,12 @@
+{
+  "functions": {
+    "source": "functions",
+    "codebase": "chat120-retention"
+  },
+  "firestore": [
+    {
+      "database": "ai-studio-2d9d38e8-af84-433d-a0ab-3711b8457c48",
+      "rules": "firestore.rules"
+    }
+  ]
+}

@@ -23,7 +23,11 @@ import {
   getDocFromServer,
   updateDoc,
   getDocs,
+  getDocsFromServer,
   deleteDoc,
+  deleteField,
+  writeBatch,
+  arrayRemove,
   limit,
   ref,
   uploadBytes,
@@ -142,13 +146,13 @@ export const DISAPPEARING_MESSAGE_OPTIONS = [
   { id: '5m', label: '5 Minutes', ms: 5 * 60 * 1000 },
   { id: '15m', label: '15 Minutes', ms: 15 * 60 * 1000 },
   { id: '30m', label: '30 Minutes', ms: 30 * 60 * 1000 },
-  { id: '1h', label: '1 Hour (Default)', ms: 60 * 60 * 1000 },
-  { id: '2h', label: '2 Hours', ms: 2 * 60 * 60 * 1000 },
+  { id: '1h', label: '1 Hour', ms: 60 * 60 * 1000 },
+  { id: '2h', label: '2 Hours (Default)', ms: 2 * 60 * 60 * 1000 },
   { id: '24h', label: '24 Hours', ms: 24 * 60 * 60 * 1000 },
   { id: 'off', label: 'Off (Keep until account wipe)', ms: null },
 ];
 
-export const DEFAULT_DISAPPEARING_MS = 60 * 60 * 1000; // 1 hour
+export const DEFAULT_DISAPPEARING_MS = 2 * 60 * 60 * 1000;
 
 export function getDisappearingDuration(chat?: { disappearingDuration?: number | null } | null, user?: { disappearingDuration?: number | null } | null): number | null {
   if (chat && chat.disappearingDuration !== undefined) {
@@ -177,17 +181,17 @@ export function wipeAllLocalCredentials() {
 }
 
 export async function purgeMessageWithChunks(chatId: string, messageId: string, isChunked?: boolean) {
-  try {
-    if (isChunked !== false) {
-      const chunksRef = collection(db, 'chats', chatId, 'messages', messageId, 'chunks');
-      const chunksSnap = await getDocs(chunksRef);
-      const deletePromises = chunksSnap.docs.map(d => deleteDoc(d.ref).catch(() => {}));
-      await Promise.all(deletePromises);
+  const messageRef = doc(db, 'chats', chatId, 'messages', messageId);
+  if (isChunked !== false) {
+    const chunksSnap = await getDocsFromServer(collection(messageRef, 'chunks'));
+    // Commit chunk deletions before removing the parent so failed cleanup can be retried.
+    for (let i = 0; i < chunksSnap.docs.length; i += 10) {
+      const batch = writeBatch(db);
+      for (const chunk of chunksSnap.docs.slice(i, i + 10)) batch.delete(chunk.ref);
+      await batch.commit();
     }
-    await deleteDoc(doc(db, 'chats', chatId, 'messages', messageId)).catch(() => {});
-  } catch (err) {
-    console.warn(`Failed to purge message ${messageId}:`, err);
   }
+  await deleteDoc(messageRef);
 }
 
 // Client-side image optimization (resizes to maxDim and compresses to JPEG, typically 50-120KB)
@@ -224,7 +228,7 @@ export function compressImage(file: File, maxDim = 1200, quality = 0.75): Promis
   });
 }
 
-export function readFileAsDataURL(file: File): Promise<string> {
+export function readFileAsDataURL(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = (e) => resolve(e.target?.result as string);
@@ -346,6 +350,7 @@ interface Message {
   deletedFor?: string[];
   isChunked?: boolean;
   totalChunks?: number;
+  mediaMimeType?: string;
   thumbnailUrl?: string;
   textContent?: string;
   officeCategory?: string;
@@ -1200,6 +1205,9 @@ const MessageBubble: React.FC<{
   const [showFilePreview, setShowFilePreview] = useState(false);
   const [chunkedMediaUrl, setChunkedMediaUrl] = useState<string | null>(null);
   const [isLoadingChunked, setIsLoadingChunked] = useState(false);
+  useEffect(() => () => {
+    if (chunkedMediaUrl) URL.revokeObjectURL(chunkedMediaUrl);
+  }, [chunkedMediaUrl]);
   const reactionEmojis = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
 
   const handleLoadChunkedMedia = async () => {
@@ -1211,7 +1219,10 @@ const MessageBubble: React.FC<{
         orderBy('index', 'asc')
       ));
       const chunkDataList = chunksSnap.docs.map(d => d.data().data as string);
-      const mime = message.type === 'video' ? 'video/mp4' : 'application/octet-stream';
+      if (message.totalChunks !== undefined && chunkDataList.length !== message.totalChunks) {
+        throw new Error('Some attachment data is unavailable.');
+      }
+      const mime = message.mediaMimeType || (message.type === 'video' ? 'video/mp4' : 'application/octet-stream');
       const assembledUrl = assembleChunksToBlobUrl(chunkDataList, mime);
       setChunkedMediaUrl(assembledUrl);
     } catch (e) {
@@ -1416,13 +1427,18 @@ const MessageBubble: React.FC<{
         )}
 
         {/* Image Attachment (Completed) */}
-        {message.type === 'image' && message.imageUrl && !uploadItem && (
+        {message.type === 'image' && message.isChunked && !chunkedMediaUrl && !uploadItem && (
+          <button type="button" onClick={handleLoadChunkedMedia} disabled={isLoadingChunked} className="mb-2 rounded-xl bg-black/25 px-4 py-3 text-sm">
+            {isLoadingChunked ? 'Loading photo…' : 'Load photo'}
+          </button>
+        )}
+        {message.type === 'image' && (chunkedMediaUrl || message.imageUrl) && !uploadItem && (
           <div 
-            onClick={() => onImageClick?.(message.imageUrl!)}
+            onClick={() => onImageClick?.((chunkedMediaUrl || message.imageUrl)!)}
             className="relative group mb-2 cursor-pointer rounded-xl overflow-hidden"
           >
             <img 
-              src={message.imageUrl} 
+              src={chunkedMediaUrl || message.imageUrl}
               className="rounded-xl max-w-full max-h-80 object-cover" 
               alt="Shared" 
               referrerPolicy="no-referrer" 
@@ -2053,7 +2069,7 @@ const ProfileModal = ({
                 <span className="text-xs font-mono font-bold px-2.5 py-1 rounded-lg text-sky-400 bg-sky-500/15">
                   {user.disappearingDuration !== undefined
                     ? (DISAPPEARING_MESSAGE_OPTIONS.find(o => o.ms === user.disappearingDuration)?.label || 'Custom')
-                    : '1 Hour (Default)'}
+                    : '2 Hours (Default)'}
                 </span>
               </div>
 
@@ -2966,7 +2982,8 @@ export default function App() {
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeUploads, setActiveUploads] = useState<MediaUploadItem[]>([]);
-  const uploadTasksRef = useRef<Record<string, any>>({});
+  const uploadTasksRef = useRef<Record<string, { cancel: () => void; done: Promise<void> }>>({});
+  const purgeInProgressRef = useRef(false);
   const isUploading = useMemo(() => activeUploads.some(u => u.status === 'uploading'), [activeUploads]);
   const [toast, setToast] = useState<string | null>(null);
   const [chatFilter, setChatFilter] = useState<'all' | 'direct' | 'group' | 'requests'>('all');
@@ -3064,23 +3081,14 @@ export default function App() {
       const stored = localStorage.getItem('chat120_user_session') || localStorage.getItem('chatwave_user_session');
       if (stored) {
         const parsed = JSON.parse(stored) as UserProfile;
-        const now = Date.now();
-        if (parsed.expiresAt && now >= parsed.expiresAt) {
-          // Expired
-          localStorage.removeItem('chat120_user_session');
-          localStorage.removeItem('chatwave_user_session');
-          deleteDoc(doc(db, 'users', parsed.uid)).catch(() => {});
-          setUser(null);
-          setAuthLoading(false);
-          showNotification('Your previous 120-minute session expired and your ID was deleted.');
-        } else {
-          setUser(parsed);
-          setAuthLoading(false);
+        setUser(parsed);
+        setAuthLoading(false);
+        if (!parsed.expiresAt || Date.now() < parsed.expiresAt) {
           // Sync with Firestore in background
           getDoc(doc(db, 'users', parsed.uid)).then(snap => {
             if (snap.exists()) {
               const remote = snap.data() as UserProfile;
-              setUser(prev => prev ? { ...prev, ...remote, photoURL: getAvatarUrl(remote.uid, remote.photoURL) } : null);
+              setUser(prev => prev?.uid === parsed.uid ? { ...prev, ...remote, photoURL: getAvatarUrl(remote.uid, remote.photoURL) } : prev);
             } else {
               // The user document was deleted (fresh database reset)
               localStorage.removeItem('chat120_user_session');
@@ -3140,7 +3148,7 @@ export default function App() {
       setActiveChat(prev => {
         if (!prev) return null;
         const fresh = chatList.find(c => c.id === prev.id);
-        return fresh || prev;
+        return fresh || (snapshot.metadata.fromCache ? prev : null);
       });
       setChatsLoading(false);
     }, (error) => {
@@ -3265,7 +3273,7 @@ export default function App() {
     });
   }, [chats, user]);
 
-  // Auto-delete / Disappearing Messages after 1 hour (WhatsApp-style)
+  // Resolve the disappearing-message timer for the active chat.
   // Disappearing Messages duration calculation (respects per-chat setting, falls back to user default, or 1h default)
   const activeChatDisappearingMs = useMemo(() => {
     return getDisappearingDuration(activeChat, user);
@@ -3323,11 +3331,13 @@ export default function App() {
       });
 
       for (const expMsg of expiredMsgs) {
-        await purgeMessageWithChunks(activeChat.id, expMsg.id, (expMsg as any).isChunked);
+        await purgeMessageWithChunks(activeChat.id, expMsg.id, expMsg.isChunked).catch(error => {
+          console.warn('Failed to delete expired message:', error);
+        });
       }
     };
 
-    sweepActiveChat();
+    void sweepActiveChat();
     const fastInterval = setInterval(sweepActiveChat, 4000);
 
     // Global background sweeper (every 20s) across all chats so expired messages in inactive chats are also purged with chunks
@@ -3364,99 +3374,99 @@ export default function App() {
     };
   }, [activeChat, messages, chats, user]);
 
-  // Comprehensive User Data & Session Purge: leaves zero residual data on Firestore or client
+  const clearLocalSession = () => {
+    for (const task of Object.values(uploadTasksRef.current)) task.cancel();
+    for (const item of activeUploads) {
+      if (item.previewUrl.startsWith('blob:')) URL.revokeObjectURL(item.previewUrl);
+    }
+    wipeAllLocalCredentials();
+    setUser(null);
+    setActiveChat(null);
+    setChats([]);
+    setMessages([]);
+    setActiveUploads([]);
+    setShowProfileModal(false);
+    setShowDeleteAccountConfirm(false);
+  };
+
   const purgeAllUserData = async (targetUser: UserProfile) => {
+    if (purgeInProgressRef.current) return false;
+    purgeInProgressRef.current = true;
     const targetUid = targetUser.uid;
+
     try {
-      // 1. Delete user document from 'users'
-      await deleteDoc(doc(db, 'users', targetUid)).catch(() => {});
+      const uploads = Object.values(uploadTasksRef.current);
+      uploads.forEach(task => task.cancel());
+      await Promise.all(uploads.map(task => task.done));
 
-      // 2. Scan and purge all chats the user participated in
-      for (const chat of chats) {
-        try {
-          if (chat.type === 'dm') {
-            // In 1-on-1 DM: purge all messages and chunks, then delete the DM chat document completely
-            const msgsSnap = await getDocs(collection(db, 'chats', chat.id, 'messages'));
-            for (const mDoc of msgsSnap.docs) {
-              await purgeMessageWithChunks(chat.id, mDoc.id, mDoc.data()?.isChunked);
-            }
-            await deleteDoc(doc(db, 'chats', chat.id)).catch(() => {});
-          } else if (chat.type === 'group') {
-            // Group chat: delete all messages sent by this user and all chunks
-            const userMsgsSnap = await getDocs(
-              query(collection(db, 'chats', chat.id, 'messages'), where('senderId', '==', targetUid))
-            );
-            for (const mDoc of userMsgsSnap.docs) {
-              await purgeMessageWithChunks(chat.id, mDoc.id, mDoc.data()?.isChunked);
-            }
-            // Remove user from group participants
-            const remainingParticipants = (chat.participants || []).filter((p: string) => p !== targetUid);
-            if (remainingParticipants.length === 0) {
-              const allMsgsSnap = await getDocs(collection(db, 'chats', chat.id, 'messages'));
-              for (const mDoc of allMsgsSnap.docs) {
-                await purgeMessageWithChunks(chat.id, mDoc.id, mDoc.data()?.isChunked);
-              }
-              await deleteDoc(doc(db, 'chats', chat.id)).catch(() => {});
-            } else {
-              await updateDoc(doc(db, 'chats', chat.id), {
-                participants: remainingParticipants,
-              }).catch(() => {});
-            }
-          }
-        } catch (chatErr) {
-          console.warn('Error purging chat during account delete:', chatErr);
+      // The chat subscription may still be loading when an expired session is reopened.
+      const chatSnap = await getDocsFromServer(query(
+        collection(db, 'chats'),
+        where('participants', 'array-contains', targetUid)
+      ));
+      for (const chatDoc of chatSnap.docs) {
+        const chat = chatDoc.data() as Chat;
+        const remainingParticipants = chat.participants.filter(p => p !== targetUid);
+        const removeChat = chat.type === 'dm' || remainingParticipants.length === 0;
+        const messagesRef = collection(chatDoc.ref, 'messages');
+        const messagesSnap = await getDocsFromServer(removeChat
+          ? messagesRef
+          : query(messagesRef, where('senderId', '==', targetUid)));
+        if (!removeChat && (!messagesSnap.empty || chat.createdBy === targetUid)) {
+          await updateDoc(chatDoc.ref, { lastMessage: deleteField() });
+        }
+        for (const message of messagesSnap.docs) {
+          await purgeMessageWithChunks(chatDoc.id, message.id, message.data().isChunked);
+        }
+
+        if (removeChat) {
+          await deleteDoc(chatDoc.ref);
+        } else {
+          await updateDoc(chatDoc.ref, {
+            participants: arrayRemove(targetUid),
+            ...(chat.createdBy === targetUid && { createdBy: remainingParticipants[0] }),
+            ...(chat.participantsDetails?.[targetUid] && { [`participantsDetails.${targetUid}`]: deleteField() }),
+            ...(chat.clearedAt?.[targetUid] !== undefined && { [`clearedAt.${targetUid}`]: deleteField() }),
+          });
         }
       }
 
-      // 3. Purge WebRTC call records involving user
-      try {
-        const callsQuery1 = query(collection(db, 'calls'), where('callerId', '==', targetUid));
-        const callsSnap1 = await getDocs(callsQuery1);
-        for (const cDoc of callsSnap1.docs) {
-          await deleteDoc(cDoc.ref).catch(() => {});
-        }
-        const callsQuery2 = query(collection(db, 'calls'), where('receiverId', '==', targetUid));
-        const callsSnap2 = await getDocs(callsQuery2);
-        for (const cDoc of callsSnap2.docs) {
-          await deleteDoc(cDoc.ref).catch(() => {});
-        }
-      } catch (callErr) {
-        console.warn('Error purging calls:', callErr);
+      const calls = await Promise.all(['callerId', 'receiverId'].map(field =>
+        getDocsFromServer(query(collection(db, 'calls'), where(field, '==', targetUid)))
+      ));
+      for (const snapshot of calls) {
+        for (const call of snapshot.docs) await deleteDoc(call.ref);
       }
+      await deleteDoc(doc(db, 'users', targetUid));
 
-      // 4. Delete Auth user or Sign Out
       try {
-        if (auth.currentUser && auth.currentUser.uid === targetUid) {
+        if (auth.currentUser?.uid === targetUid) {
           await auth.currentUser.delete().catch(() => signOut(auth));
         } else {
           await signOut(auth);
         }
-      } catch {}
+      } catch (error) {
+        console.warn('Could not sign out after deleting session:', error);
+      }
 
-      // 5. Wipe all local credentials, tokens, session keys
-      wipeAllLocalCredentials();
-
-      // 6. Reset in-memory states
-      setUser(null);
-      setActiveChat(null);
-      setChats([]);
-      setMessages([]);
-      setActiveUploads([]);
-      setShowProfileModal(false);
-      setShowDeleteAccountConfirm(false);
-    } catch (err) {
-      console.error('Fatal error during purgeAllUserData:', err);
+      clearLocalSession();
+      return true;
+    } catch (error) {
+      console.error('Could not finish deleting session data:', error);
+      return false;
+    } finally {
+      purgeInProgressRef.current = false;
     }
   };
 
-  // Universal ID Auto-Deletion & Countdown (Supports customizable duration or Off)
+  // The scheduled job deletes server data. End the local session even while offline.
   useEffect(() => {
     if (!user) {
       setSessionRemainingSeconds(null);
       return;
     }
 
-    const checkExpiry = async () => {
+    const checkExpiry = () => {
       // If user turned off auto-delete (expiresAt is null or 0)
       if (!user.expiresAt || user.expiresAt <= 0) {
         setSessionRemainingSeconds(null);
@@ -3465,19 +3475,19 @@ export default function App() {
 
       const now = Date.now();
       const expiresAt = user.expiresAt;
-      const remaining = Math.max(0, Math.floor((expiresAt - now) / 1000));
+      const remaining = Math.max(0, Math.ceil((expiresAt - now) / 1000));
       setSessionRemainingSeconds(remaining);
 
-      if (remaining <= 0) {
-        await purgeAllUserData(user);
-        showNotification('Your temporary session has expired. All data was permanently deleted.');
+      if (now >= expiresAt) {
+        void signOut(auth).catch(error => console.warn('Could not sign out expired session:', error));
+        clearLocalSession();
       }
     };
 
     checkExpiry();
     const timer = setInterval(checkExpiry, 1000);
     return () => clearInterval(timer);
-  }, [user, chats]);
+  }, [user, activeUploads]);
 
   // Adjust account auto-delete lifetime or turn it off
   const handleUpdateExpiry = async (newDurationMs: number | null) => {
@@ -3577,8 +3587,11 @@ export default function App() {
   // Delete account and permanently wipe user doc, auth, and all data
   const handleDeleteAccount = async () => {
     if (!user) return;
-    await purgeAllUserData(user);
-    showNotification('Account and all associated data permanently deleted.');
+    if (await purgeAllUserData(user)) {
+      showNotification('Account and associated chat data deleted.');
+    } else {
+      showNotification('Could not finish deleting the account. Check your connection and retry.');
+    }
   };
 
   // Delete session manually on exit
@@ -4449,253 +4462,106 @@ export default function App() {
     }
   };
 
-  const executeUpload = async (item: MediaUploadItem) => {
-    if (!user || !item) return;
+  const executeUpload = (item: MediaUploadItem) => {
+    if (!user || uploadTasksRef.current[item.id]) return;
 
-    let isAborted = false;
-    let abortMsgDocId: string | null = null;
-    uploadTasksRef.current[item.id] = {
-      cancel: () => {
-        isAborted = true;
-        if (abortMsgDocId) {
-          deleteDoc(doc(db, 'chats', item.chatId, 'messages', abortMsgDocId)).catch(() => {});
-        }
-      }
+    const sessionExpired = () => Boolean(user.expiresAt && Date.now() >= user.expiresAt);
+    if (purgeInProgressRef.current || sessionExpired()) {
+      setActiveUploads(prev => prev.filter(u => u.id !== item.id));
+      if (item.previewUrl.startsWith('blob:')) URL.revokeObjectURL(item.previewUrl);
+      showNotification(sessionExpired() ? 'Your chat session has expired.' : 'Your chat session is being deleted.');
+      return;
+    }
+
+    let cancelled = false;
+    let startedWriting = false;
+    const chatRef = doc(db, 'chats', item.chatId);
+    // Keep a stable document ID so cleanup and retries can find any partial upload.
+    const messageRef = doc(collection(chatRef, 'messages'), item.id);
+    const checkUpload = () => {
+      if (cancelled || sessionExpired()) throw new Error('Upload cancelled.');
+    };
+    const setProgress = (progress: number) => {
+      setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, progress } : u));
     };
 
-    try {
-      // 1. IMAGES (Instant client-side canvas compression -> smooth WhatsApp circular progress -> direct Firestore save in ~0.35s!)
-      if (item.fileType === 'image') {
-        const opt = await optimizeImageFile(item.file, 1200, 0.78);
-        if (isAborted) return;
-
-        // Smooth WhatsApp circular progress ring
-        setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, previewUrl: opt.dataUrl, progress: 28, status: 'uploading' } : u));
-        await new Promise(r => setTimeout(r, 90));
-        if (isAborted) return;
-
-        setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, progress: 68 } : u));
-        await new Promise(r => setTimeout(r, 110));
-        if (isAborted) return;
-
-        setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, progress: 100 } : u));
-        await new Promise(r => setTimeout(r, 60));
-        if (isAborted) return;
-
-        await finalizeUploadSuccess(item, opt.dataUrl);
-        return;
-      }
-
-      // 2. VIDEOS
-      if (item.fileType === 'video') {
-        const vidThumb = await generateVideoThumbnail(item.file);
-        if (isAborted) return;
-        if (vidThumb) {
-          setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, previewUrl: vidThumb } : u));
-        }
-
-        // Small video under 750KB
-        if (item.fileSize <= 750 * 1024) {
-          const dataUrl = await readFileAsDataURL(item.file);
-          if (isAborted) return;
-
-          setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, progress: 35 } : u));
-          await new Promise(r => setTimeout(r, 100));
-          if (isAborted) return;
-
-          setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, progress: 75 } : u));
-          await new Promise(r => setTimeout(r, 120));
-          if (isAborted) return;
-
-          setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, progress: 100 } : u));
-          await new Promise(r => setTimeout(r, 60));
-          if (isAborted) return;
-
-          await finalizeUploadSuccess(item, dataUrl);
-          return;
-        }
-
-        // Larger video (> 750KB): chunked Firestore upload with real chunk progress
-        const chunks = await sliceFileIntoBase64Chunks(item.file);
-        const totalChunks = chunks.length;
-
-        const defaultText = '🎥 Video';
-        const msgRef = await addDoc(collection(db, 'chats', item.chatId, 'messages'), {
-          chatId: item.chatId,
-          senderId: user.uid,
-          senderName: user.displayName,
-          text: defaultText,
-          type: 'video',
-          videoUrl: vidThumb || '',
-          thumbnailUrl: vidThumb || '',
-          isChunked: true,
-          totalChunks,
-          fileName: item.fileName,
-          fileSize: item.fileSize,
-          createdAt: serverTimestamp(),
-        });
-        abortMsgDocId = msgRef.id;
-
-        for (let i = 0; i < totalChunks; i++) {
-          if (isAborted) {
-            deleteDoc(msgRef).catch(() => {});
-            return;
-          }
-
-          await setDoc(doc(db, 'chats', item.chatId, 'messages', msgRef.id, 'chunks', String(i)), {
-            index: i,
-            data: chunks[i]
-          });
-
-          const progress = Math.round(((i + 1) / totalChunks) * 100);
-          setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, progress } : u));
-        }
-
-        await updateDoc(doc(db, 'chats', item.chatId), {
-          lastMessage: defaultText,
-          lastMessageAt: serverTimestamp(),
-        });
-
-        if (item.previewUrl?.startsWith('blob:')) {
-          try { URL.revokeObjectURL(item.previewUrl); } catch {}
-        }
-        delete uploadTasksRef.current[item.id];
-        setActiveUploads(prev => prev.filter(u => u.id !== item.id));
-        showNotification('Video sent!');
-        return;
-      }
-
-      // 3. DOCUMENTS & FILES
-      if (item.fileSize <= 750 * 1024) {
-        const dataUrl = await readFileAsDataURL(item.file);
-        if (isAborted) return;
-
-        setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, progress: 40 } : u));
-        await new Promise(r => setTimeout(r, 90));
-        if (isAborted) return;
-
-        setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, progress: 80 } : u));
-        await new Promise(r => setTimeout(r, 110));
-        if (isAborted) return;
-
-        setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, progress: 100 } : u));
-        await new Promise(r => setTimeout(r, 60));
-        if (isAborted) return;
-
-        await finalizeUploadSuccess(item, dataUrl);
-        return;
-      } else {
-        const officeInfo = getOfficeFileInfo(item.fileName);
-        let textContent: string | undefined;
-        if (item.file && item.fileSize <= 350 * 1024 && (officeInfo.isSpreadsheet || officeInfo.isTextDoc)) {
-          try {
-            textContent = await item.file.text();
-          } catch {}
-        }
-
-        const chunks = await sliceFileIntoBase64Chunks(item.file);
-        const totalChunks = chunks.length;
-        const defaultText = `📄 ${item.fileName}`;
-
-        const msgRef = await addDoc(collection(db, 'chats', item.chatId, 'messages'), {
-          chatId: item.chatId,
-          senderId: user.uid,
-          senderName: user.displayName,
-          text: defaultText,
-          type: 'file',
-          fileUrl: '',
-          isChunked: true,
-          totalChunks,
-          fileName: item.fileName,
-          fileSize: item.fileSize,
-          officeCategory: officeInfo.category,
-          textContent: textContent || null,
-          createdAt: serverTimestamp(),
-        });
-        abortMsgDocId = msgRef.id;
-
-        for (let i = 0; i < totalChunks; i++) {
-          if (isAborted) {
-            deleteDoc(msgRef).catch(() => {});
-            return;
-          }
-
-          await setDoc(doc(db, 'chats', item.chatId, 'messages', msgRef.id, 'chunks', String(i)), {
-            index: i,
-            data: chunks[i]
-          });
-
-          const progress = Math.round(((i + 1) / totalChunks) * 100);
-          setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, progress } : u));
-        }
-
-        await updateDoc(doc(db, 'chats', item.chatId), {
-          lastMessage: defaultText,
-          lastMessageAt: serverTimestamp(),
-        });
-
-        if (item.previewUrl?.startsWith('blob:')) {
-          try { URL.revokeObjectURL(item.previewUrl); } catch {}
-        }
-        delete uploadTasksRef.current[item.id];
-        setActiveUploads(prev => prev.filter(u => u.id !== item.id));
-        showNotification('File sent!');
-        return;
-      }
-    } catch (err: any) {
-      console.error('Upload error:', err);
-      delete uploadTasksRef.current[item.id];
-      setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, status: 'failed', error: err?.message || 'Failed to start upload' } : u));
-    }
-  };
-
-  const finalizeUploadSuccess = async (item: MediaUploadItem, finalUrl: string) => {
-    if (!user) return;
-    delete uploadTasksRef.current[item.id];
-
-    const officeInfo = getOfficeFileInfo(item.fileName);
-    let textContent: string | undefined;
-    if (item.file && item.fileSize <= 350 * 1024 && (officeInfo.isSpreadsheet || officeInfo.isTextDoc)) {
+    const done = Promise.resolve().then(async () => {
       try {
-        textContent = await item.file.text();
-      } catch {}
-    }
+        checkUpload();
+        // Remove partial data from a previous attempt before writing to the same path.
+        if (item.status === 'failed') await purgeMessageWithChunks(item.chatId, item.id);
+        const optimized = item.fileType === 'image' ? await optimizeImageFile(item.file, 1200, 0.78) : null;
+        const contents = optimized?.blob ?? item.file;
+        const officeInfo = item.fileType === 'file' ? getOfficeFileInfo(item.fileName) : null;
+        const textContent = officeInfo?.isTextDoc && item.fileSize <= 350 * 1024
+          ? await item.file.text().catch(() => null)
+          : null;
+        const defaultText = item.fileType === 'image' ? '📷 Photo' : item.fileType === 'video' ? '🎥 Video' : `📄 ${item.fileName}`;
+        const metadata = {
+          chatId: item.chatId,
+          senderId: user.uid,
+          senderName: user.displayName,
+          text: defaultText,
+          type: item.fileType,
+          fileName: item.fileName,
+          fileSize: item.fileSize,
+          ...(officeInfo && { officeCategory: officeInfo.category }),
+          textContent,
+          mediaMimeType: contents.type || 'application/octet-stream',
+        };
 
-    const defaultText = item.fileType === 'image' ? '📷 Photo' : item.fileType === 'video' ? '🎥 Video' : `📄 ${item.fileName}`;
+        // Base64 expands the data, and the duplicated text preview counts toward the same document limit.
+        const textBytes = textContent ? new TextEncoder().encode(textContent).length : 0;
+        const chunked = Math.ceil(contents.size / 3) * 4 + textBytes > 950 * 1024;
+        let inlineData = {};
+        if (chunked) {
+          const chunks = await sliceFileIntoBase64Chunks(contents);
+          const thumbnailUrl = item.fileType === 'video' ? await generateVideoThumbnail(item.file) : null;
+          checkUpload();
+          startedWriting = true;
+          // The message query orders by createdAt. Add that field only after all chunks are stored.
+          await setDoc(messageRef, { ...metadata, isChunked: true, totalChunks: chunks.length, thumbnailUrl });
+          for (let i = 0; i < chunks.length; i++) {
+            checkUpload();
+            await setDoc(doc(collection(messageRef, 'chunks'), String(i)), { index: i, data: chunks[i] });
+            setProgress(Math.round((i + 1) / chunks.length * 95));
+          }
+        } else {
+          const dataUrl = optimized?.dataUrl || await readFileAsDataURL(contents);
+          inlineData = {
+            imageUrl: item.fileType === 'image' ? dataUrl : null,
+            videoUrl: item.fileType === 'video' ? dataUrl : null,
+            fileUrl: item.fileType === 'file' ? dataUrl : null,
+          };
+          setProgress(75);
+        }
 
-    try {
-      await addDoc(collection(db, 'chats', item.chatId, 'messages'), {
-        chatId: item.chatId,
-        senderId: user.uid,
-        senderName: user.displayName,
-        text: defaultText,
-        imageUrl: item.fileType === 'image' ? finalUrl : null,
-        videoUrl: item.fileType === 'video' ? finalUrl : null,
-        fileUrl: item.fileType === 'file' ? finalUrl : null,
-        fileName: item.fileName,
-        fileSize: item.fileSize,
-        type: item.fileType,
-        officeCategory: item.fileType === 'file' ? officeInfo.category : undefined,
-        textContent: textContent || null,
-        createdAt: serverTimestamp(),
-      });
-
-      await updateDoc(doc(db, 'chats', item.chatId), {
-        lastMessage: defaultText,
-        lastMessageAt: serverTimestamp(),
-      });
-
-      // Cleanup object URL
-      if (item.previewUrl?.startsWith('blob:')) {
-        try { URL.revokeObjectURL(item.previewUrl); } catch {}
+        checkUpload();
+        const batch = writeBatch(db);
+        if (chunked) {
+          batch.update(messageRef, { createdAt: serverTimestamp() });
+        } else {
+          batch.set(messageRef, { ...metadata, ...inlineData, isChunked: false, createdAt: serverTimestamp() });
+        }
+        batch.update(chatRef, { lastMessage: defaultText, lastMessageAt: serverTimestamp() });
+        await batch.commit();
+        if (item.previewUrl.startsWith('blob:')) URL.revokeObjectURL(item.previewUrl);
+        setActiveUploads(prev => prev.filter(u => u.id !== item.id));
+      } catch (error) {
+        if (startedWriting) {
+          await purgeMessageWithChunks(item.chatId, item.id, true).catch(cleanupError => {
+            console.warn('Failed to clean up partial upload:', cleanupError);
+          });
+        }
+        if (cancelled || sessionExpired()) return;
+        const message = error instanceof Error ? error.message : 'Could not send attachment.';
+        console.error('Upload error:', error);
+        setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, status: 'failed', error: message } : u));
+      } finally {
+        delete uploadTasksRef.current[item.id];
       }
-
-      // Remove from active uploads
-      setActiveUploads(prev => prev.filter(u => u.id !== item.id));
-    } catch (dbErr) {
-      console.error('Failed to save message to Firestore:', dbErr);
-      setActiveUploads(prev => prev.map(u => u.id === item.id ? { ...u, status: 'failed', error: 'Database save failed. Tap to retry.' } : u));
-    }
+    });
+    uploadTasksRef.current[item.id] = { cancel: () => { cancelled = true; }, done };
   };
 
   const handleCancelUpload = (uploadId: string) => {
@@ -4706,7 +4572,6 @@ export default function App() {
       } catch (e) {
         console.warn('Cancel task note:', e);
       }
-      delete uploadTasksRef.current[uploadId];
     }
 
     const item = activeUploads.find(u => u.id === uploadId);
@@ -4720,10 +4585,10 @@ export default function App() {
 
   const handleRetryUpload = (uploadId: string) => {
     const item = activeUploads.find(u => u.id === uploadId);
-    if (!item) return;
+    if (!item || uploadTasksRef.current[uploadId]) return;
 
     setActiveUploads(prev => prev.map(u => u.id === uploadId ? { ...u, status: 'uploading', progress: 0, error: undefined } : u));
-    executeUpload({ ...item, status: 'uploading', progress: 0, error: undefined });
+    executeUpload(item);
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, mediaKind: 'media' | 'doc' | 'camera' = 'media') => {
@@ -5434,7 +5299,8 @@ export default function App() {
     };
   }, [activeCall?.id, stream]);
 
-  if (authLoading) {
+  const sessionHasExpired = Boolean(user?.expiresAt && Date.now() >= user.expiresAt);
+  if (authLoading || sessionHasExpired) {
     return (
       <div className="h-full h-[100dvh] w-full overflow-hidden bg-[#111b21] flex flex-col items-center justify-center p-4">
         <motion.div 
@@ -5452,7 +5318,9 @@ export default function App() {
           <h1 className="text-2xl font-bold text-[#e9edef] tracking-tight mb-2">Chat 120</h1>
           <div className="flex items-center gap-2 text-[#8696a0] text-sm">
             <div className="w-2 h-2 rounded-full bg-[#00a884] animate-pulse"></div>
-            <span>Connecting securely...</span>
+            <span role="status">
+              {sessionHasExpired ? 'Your session has expired.' : 'Connecting securely…'}
+            </span>
           </div>
         </motion.div>
       </div>
@@ -6157,7 +6025,7 @@ export default function App() {
                 {/* 1-Hour Disappearing Message Notice */}
                 <div className="flex justify-center mb-3">
                   <div className="bg-[#182229]/90 border border-[#00a884]/30 rounded-xl px-3.5 py-1.5 text-center text-xs text-[#8696a0] max-w-md shadow-sm backdrop-blur-sm select-none">
-                    <span className="text-[#00a884] font-semibold">⏱️ Disappearing Messages:</span> Chats & code automatically delete after 1 hour.
+                    <span className="text-[#00a884] font-semibold">⏱️ Disappearing Messages:</span> Messages and files use a two-hour timer by default.
                   </div>
                 </div>
 
@@ -6248,7 +6116,7 @@ export default function App() {
                       </div>
                       <p className="text-[#e9edef] font-semibold text-sm mb-1">No messages here yet</p>
                       <p className="text-[#8696a0] text-xs max-w-xs leading-relaxed">
-                        Say hello, share a voice note, or drop code snippets. All messages disappear automatically in 1 hour.
+                        Say hello, share a voice note, or drop code snippets.
                       </p>
                     </motion.div>
                   );

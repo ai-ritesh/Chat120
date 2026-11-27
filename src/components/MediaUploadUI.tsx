@@ -36,8 +36,7 @@ export function optimizeImageFile(
   return new Promise((resolve) => {
     // If it's a GIF or SVG, do not compress as canvas would lose animation or vector crispness
     if (file.type === 'image/gif' || file.type === 'image/svg+xml') {
-      const url = URL.createObjectURL(file);
-      resolve({ blob: file, dataUrl: url, width: 0, height: 0 });
+      resolve({ blob: file, dataUrl: '', width: 0, height: 0 });
       return;
     }
 
@@ -156,7 +155,7 @@ export function generateVideoThumbnail(file: File): Promise<string> {
 
 export const CHUNK_SIZE = 450 * 1024; // 450KB chunks for rock-solid Firestore persistence
 
-export async function sliceFileIntoBase64Chunks(file: File): Promise<string[]> {
+export async function sliceFileIntoBase64Chunks(file: Blob): Promise<string[]> {
   const chunks: string[] = [];
   let offset = 0;
   while (offset < file.size) {
@@ -365,7 +364,7 @@ export const MessageUploadingMedia: React.FC<{
         {item.status === 'failed' && (
           <span className="mt-2 text-[11px] font-medium text-amber-300 drop-shadow flex items-center gap-1">
             <AlertCircle className="w-3.5 h-3.5 text-amber-400" />
-            <span>Upload failed · Tap to retry</span>
+            <span title={item.error}>{item.error || 'Upload failed. Tap to retry.'}</span>
           </span>
         )}
 

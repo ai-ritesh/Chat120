@@ -1,0 +1,11 @@
+# Chat120 scheduled cleanup
+
+The Firebase function checks every minute for Chat120 IDs whose account timer has ended. It deletes direct chats and their attachments, removes the expired member's messages and profile details from shared groups, and clears associated call records. The function keeps the profile until cleanup succeeds so the next run can retry an interruption. Sessions with account auto-delete disabled have no deadline for this job.
+
+Deploy from the repository root with the Firebase CLI signed in to the Chat120 Firebase project. The project must have the Blaze plan and Cloud Scheduler enabled. The function and Firestore rules must target the same Firestore database as the frontend. If the frontend overrides `VITE_FIREBASE_DATABASE_ID`, set `CHAT120_DATABASE_ID` for the function and update the database in `firebase.json` to match.
+
+```powershell
+firebase deploy --project project-d3d7fc7d-5f32-438f-91e --only functions:chat120-retention,firestore:rules
+```
+
+Deploy the frontend after the function and rules. To verify the live setup, create a disposable session using the five-minute setting, send an attachment, close the browser, and check that its profile and attachment records disappear after the deadline and the next successful run.

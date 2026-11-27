@@ -1,38 +1,76 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
-    // User profiles: Anyone can search profiles by name or ID, but only owner can modify
+    function unlocked(data) {
+      return !data.get('retentionLocked', false);
+    }
+
+    function activeProfile(data) {
+      let expiresAt = data.get('expiresAt', null);
+      return unlocked(data) && (expiresAt == null || expiresAt == 0 || expiresAt > request.time.toMillis());
+    }
+
+    function activeSession(userId) {
+      let profile = /databases/$(database)/documents/users/$(userId);
+      return exists(profile) && activeProfile(get(profile).data);
+    }
+
+    function writableChat(data) {
+      let participants = data.participants;
+      return unlocked(data) && (data.type != 'dm' || (
+        participants.size() > 0 && activeSession(participants[0]) &&
+        (participants.size() == 1 || activeSession(participants[1]))
+      ));
+    }
+
+    function chatAllowsWrites(chatId) {
+      let chat = /databases/$(database)/documents/chats/$(chatId);
+      return exists(chat) && writableChat(get(chat).data);
+    }
+
     match /users/{userId} {
       allow read: if true;
-      allow create, update: if request.resource.data.uid == userId;
-      allow delete: if true;
+      allow create: if request.resource.data.uid == userId && !('retentionLocked' in request.resource.data);
+      allow update: if request.resource.data.uid == userId && activeProfile(resource.data)
+        && !('retentionLocked' in request.resource.data);
+      // Keep expired profiles available until the scheduled job finishes the cascade.
+      allow delete: if activeProfile(resource.data);
     }
 
     // Chats: Direct messages and groups
     match /chats/{chatId} {
       allow read: if true;
-      allow create: if request.resource.data.participants is list;
-      allow update: if true;
-      allow delete: if true;
+      allow create: if request.resource.data.participants is list && !('retentionLocked' in request.resource.data)
+        && writableChat(request.resource.data)
+        && (request.resource.data.type == 'dm' || activeSession(request.resource.data.createdBy));
+      allow update: if writableChat(resource.data) && !('retentionLocked' in request.resource.data);
+      allow delete: if unlocked(resource.data);
     }
 
     // Messages: Realtime end-to-end encrypted messaging in chats
     match /chats/{chatId}/messages/{messageId} {
       allow read: if true;
-      allow create: if request.resource.data.chatId == chatId;
-      allow update, delete: if true;
+      allow create: if request.resource.data.chatId == chatId && chatAllowsWrites(chatId)
+        && (request.resource.data.senderId == 'system' || activeSession(request.resource.data.senderId));
+      allow update: if chatAllowsWrites(chatId)
+        && request.resource.data.senderId == resource.data.senderId
+        && (resource.data.senderId == 'system' || activeSession(resource.data.senderId));
+      allow delete: if true;
 
       // Media chunks for large files and videos
       match /chunks/{chunkId} {
-        allow read, write, delete: if true;
+        allow read, delete: if true;
+        allow create, update: if chatAllowsWrites(chatId)
+          && activeSession(get(/databases/$(database)/documents/chats/$(chatId)/messages/$(messageId)).data.senderId);
       }
     }
 
     // Calls: WebRTC signaling for peer-to-peer encrypted voice calls
     match /calls/{callId} {
       allow read: if true;
-      allow create, update, delete: if true;
+      allow create: if activeSession(request.resource.data.callerId) && chatAllowsWrites(request.resource.data.chatId);
+      allow update: if chatAllowsWrites(resource.data.chatId) && activeSession(resource.data.callerId);
+      allow delete: if true;
     }
   }
 }
