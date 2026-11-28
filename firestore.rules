@@ -15,6 +15,45 @@ service cloud.firestore {
       return exists(profile) && activeProfile(get(profile).data);
     }
 
+    function ownsProfile(userId) {
+      return request.auth != null &&
+        get(/databases/$(database)/documents/users/$(userId)).data.get('authUid', null) == request.auth.uid;
+    }
+
+    function approvedChat(data) {
+      return data.type != 'dm' || data.participants.size() == 1 ||
+        (data.get('requestStatus', '') == 'accepted' && data.get('acceptedAt', null) is timestamp);
+    }
+
+    function canSendRequest(sender, receiver) {
+      let senderProfile = get(/databases/$(database)/documents/users/$(sender)).data;
+      let receiverProfile = get(/databases/$(database)/documents/users/$(receiver)).data;
+      return request.auth != null && senderProfile.get('authUid', null) == request.auth.uid &&
+        receiverProfile.get('authUid', null) is string && receiverProfile.authUid != request.auth.uid &&
+        !(receiver in senderProfile.get('blockedUsers', [])) && !(sender in receiverProfile.get('blockedUsers', []));
+    }
+
+    function validDirectChat(data) {
+      let participants = data.participants;
+      return participants.size() == 1 || (participants.size() == 2 &&
+        data.get('approvalVersion', 0) == 1 &&
+        data.get('requestStatus', '') == 'pending' && !('acceptedAt' in data) &&
+        data.requestSenderId == participants[0] && data.requestReceiverId == participants[1] &&
+        participants[0] != participants[1] && canSendRequest(participants[0], participants[1]));
+    }
+
+    function validChatUpdate(before, after) {
+      let changed = after.diff(before).affectedKeys();
+      return !changed.hasAny(['type', 'retentionLocked']) && (before.type != 'dm' || (
+        !changed.hasAny(['participants', 'requestSenderId', 'requestReceiverId', 'approvalVersion']) &&
+        ((!changed.hasAny(['requestStatus', 'acceptedAt']) && approvedChat(before)) ||
+         (!approvedChat(before) && before.get('approvalVersion', 0) == 1 &&
+          before.get('requestStatus', '') == 'pending' && canSendRequest(before.requestReceiverId, before.requestSenderId) &&
+          after.requestStatus == 'accepted' && after.acceptedAt == request.time &&
+          changed.hasOnly(['requestStatus', 'acceptedAt', 'lastMessage', 'lastMessageAt'])))
+      ));
+    }
+
     function writableChat(data) {
       let participants = data.participants;
       return unlocked(data) && (data.type != 'dm' || (
@@ -25,16 +64,18 @@ service cloud.firestore {
 
     function chatAllowsWrites(chatId) {
       let chat = /databases/$(database)/documents/chats/$(chatId);
-      return exists(chat) && writableChat(get(chat).data);
+      return exists(chat) && writableChat(get(chat).data) && approvedChat(get(chat).data);
     }
 
     match /users/{userId} {
       allow read: if true;
-      allow create: if request.resource.data.uid == userId && !('retentionLocked' in request.resource.data);
+      allow create: if request.auth != null && request.resource.data.uid == userId &&
+        request.resource.data.authUid == request.auth.uid && !('retentionLocked' in request.resource.data);
       allow update: if request.resource.data.uid == userId && activeProfile(resource.data)
-        && !('retentionLocked' in request.resource.data);
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['authUid', 'retentionLocked'])
+        && (resource.data.get('authUid', null) == null || ownsProfile(userId));
       // Keep expired profiles available until the scheduled job finishes the cascade.
-      allow delete: if activeProfile(resource.data);
+      allow delete: if activeProfile(resource.data) && (resource.data.get('authUid', null) == null || ownsProfile(userId));
     }
 
     // Chats: Direct messages and groups
@@ -42,9 +83,13 @@ service cloud.firestore {
       allow read: if true;
       allow create: if request.resource.data.participants is list && !('retentionLocked' in request.resource.data)
         && writableChat(request.resource.data)
-        && (request.resource.data.type == 'dm' || activeSession(request.resource.data.createdBy));
-      allow update: if writableChat(resource.data) && !('retentionLocked' in request.resource.data);
-      allow delete: if unlocked(resource.data);
+        && (request.resource.data.type == 'dm'
+          ? validDirectChat(request.resource.data)
+          : request.resource.data.type == 'group' && activeSession(request.resource.data.createdBy));
+      allow update: if writableChat(resource.data) && validChatUpdate(resource.data, request.resource.data);
+      allow delete: if unlocked(resource.data) && (approvedChat(resource.data) ||
+        resource.data.get('approvalVersion', 0) != 1 ||
+        ownsProfile(resource.data.requestReceiverId) || ownsProfile(resource.data.requestSenderId));
     }
 
     // Messages: Realtime end-to-end encrypted messaging in chats

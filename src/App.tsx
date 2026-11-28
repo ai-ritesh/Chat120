@@ -27,6 +27,7 @@ import {
   deleteDoc,
   deleteField,
   writeBatch,
+  runTransaction,
   arrayRemove,
   limit,
   ref,
@@ -289,6 +290,7 @@ function handleFirestoreError(error: unknown, operationType: OperationType, path
 }
 
 interface UserProfile {
+  authUid?: string;
   uid: string;
   displayName: string;
   username?: string;
@@ -320,8 +322,14 @@ interface Chat {
   requestStatus?: 'pending' | 'accepted' | 'declined';
   requestSenderId?: string;
   requestReceiverId?: string;
+  approvalVersion?: 1;
   acceptedAt?: any;
   disappearingDuration?: number | null;
+}
+
+function needsChatApproval(chat: Chat) {
+  return chat.type === 'dm' && chat.participants.length > 1 &&
+    !(chat.requestStatus === 'accepted' && chat.acceptedAt?.toMillis);
 }
 
 interface Message {
@@ -450,11 +458,7 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void }> = ({ on
     setLoading(true);
 
     try {
-      try {
-        await signInAnonymously(auth);
-      } catch (err) {
-        console.warn('Anonymous auth skipped:', err);
-      }
+      const { user: firebaseUser } = await signInAnonymously(auth);
 
       const uid = assignedUid;
       const now = Date.now();
@@ -464,6 +468,7 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void }> = ({ on
 
       const profile: UserProfile = {
         uid,
+        authUid: firebaseUser.uid,
         displayName: trimmed,
         username: trimmed.toLowerCase().replace(/\s+/g, '_'),
         photoURL: `animal:${selectedAnimal}`,
@@ -478,6 +483,7 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void }> = ({ on
       // Save to Firestore
       await setDoc(doc(db, 'users', uid), {
         uid: profile.uid,
+        authUid: firebaseUser.uid,
         displayName: profile.displayName,
         username: profile.username,
         photoURL: profile.photoURL,
@@ -816,10 +822,10 @@ const FindPeopleModal: React.FC<{
           ) : (
             filtered.map((u) => {
               const existingChat = chats.find(c => c.type === 'dm' && c.participants.includes(u.uid));
-              const isPending = existingChat?.requestStatus === 'pending';
+              const isPending = existingChat ? needsChatApproval(existingChat) : false;
               const isSender = isPending && existingChat?.requestSenderId === user.uid;
               const isReceiver = isPending && existingChat?.requestReceiverId === user.uid;
-              const isAccepted = existingChat && (!existingChat.requestStatus || existingChat.requestStatus === 'accepted');
+              const isAccepted = existingChat && !needsChatApproval(existingChat);
 
               const now = Date.now();
               const timeLeftMin = u.expiresAt ? Math.max(0, Math.floor((u.expiresAt - now) / 60000)) : 120;
@@ -900,8 +906,8 @@ const ChatItem: React.FC<{
   const displayName = getChatDisplayName(chat, currentUserId, cachedName);
   const avatarUrl = getChatAvatar(chat, currentUserId, cachedPhoto);
 
-  const isPending = chat.type === 'dm' && chat.requestStatus === 'pending';
-  const isReceiver = isPending && chat.requestReceiverId === currentUserId;
+  const isPending = needsChatApproval(chat);
+  const isReceiver = isPending && chat.approvalVersion === 1 && chat.requestReceiverId === currentUserId;
   const isSender = isPending && chat.requestSenderId === currentUserId;
   const otherId = chat.type === 'dm' ? chat.participants.find(p => p !== currentUserId) : undefined;
   const isSelfChat = chat.type === 'dm' && (!otherId || (chat.participants.length === 1 && chat.participants[0] === currentUserId));
@@ -3048,6 +3054,14 @@ export default function App() {
     setToast(msg);
     setTimeout(() => setToast(null), 4000);
   };
+
+  const warnIfChatNeedsApproval = (chat: Chat) => {
+    if (!needsChatApproval(chat)) return false;
+    showNotification(chat.requestReceiverId === user?.uid
+      ? 'Accept the request before sending anything.'
+      : 'Wait for the recipient to accept the request.');
+    return true;
+  };
   
   // Voice Call state (Voice-only with real WebRTC audio playback)
   const [incomingCall, setIncomingCall] = useState<any>(null);
@@ -3159,8 +3173,10 @@ export default function App() {
     return unsubscribe;
   }, [user]);
 
+  const activeChatNeedsApproval = Boolean(activeChat && needsChatApproval(activeChat));
   useEffect(() => {
-    if (!activeChat) {
+    if (!activeChat || activeChatNeedsApproval) {
+      setMessages([]);
       isInitialChatLoadRef.current = true;
       setShowScrollToBottom(false);
       setUnreadWhileScrolled(0);
@@ -3250,7 +3266,7 @@ export default function App() {
     });
 
     return unsubscribe;
-  }, [activeChat?.id, user?.uid]);
+  }, [activeChat?.id, activeChatNeedsApproval, user?.uid]);
 
   // Resolve user profiles for DMs so Friend sees Mine name and Mine sees Friend's name
   useEffect(() => {
@@ -3280,7 +3296,7 @@ export default function App() {
   }, [activeChat, user]);
 
   const visibleMessages = useMemo(() => {
-    if (!user) return [];
+    if (!user || activeChatNeedsApproval) return [];
     const now = Date.now();
     const userClearTime = activeChat?.clearedAt?.[user.uid] 
       ? (activeChat.clearedAt[user.uid]?.toMillis ? activeChat.clearedAt[user.uid].toMillis() : new Date(activeChat.clearedAt[user.uid]).getTime())
@@ -3311,7 +3327,7 @@ export default function App() {
       }
       return true;
     });
-  }, [messages, user, activeChat, activeChatDisappearingMs, timeTick]);
+  }, [messages, user, activeChat, activeChatNeedsApproval, activeChatDisappearingMs, timeTick]);
 
   // Dual-speed message and chunk permanent sweeper across active chat and all user chats
   useEffect(() => {
@@ -3739,139 +3755,102 @@ export default function App() {
       await handleOpenSelfChat();
       return;
     }
-
-    if (user.blockedUsers?.includes(targetUser.uid)) {
-      showNotification("You have blocked this contact. Unblock them first in Settings.");
+    if (user.blockedUsers?.includes(targetUser.uid) || targetUser.blockedUsers?.includes(user.uid)) {
+      showNotification('A chat request is unavailable for this contact.');
       return;
     }
 
     try {
-      // Check existing in-memory chats
+      const openChat = (chat: Chat) => {
+        setActiveChat(chat);
+        setSearchQuery('');
+        setShowFindPeopleModal(false);
+      };
       const existing = chats.find(c => c.type === 'dm' && c.participants.includes(targetUser.uid));
-      if (existing) {
-        setActiveChat(existing);
-        setSearchQuery('');
-        setShowFindPeopleModal(false);
+      if (existing) return openChat(existing);
+
+      const snapshot = await getDocs(query(
+        collection(db, 'chats'), where('type', '==', 'dm'), where('participants', 'array-contains', user.uid)
+      ));
+      const found = snapshot.docs.find(entry => (entry.data() as Chat).participants.includes(targetUser.uid));
+      if (found) return openChat({ ...found.data(), id: found.id } as Chat);
+
+      await auth.authStateReady();
+      if (!user.authUid || auth.currentUser?.uid !== user.authUid || !targetUser.authUid) {
+        showNotification('Both people need a current Chat120 ID to send a request.');
+        return;
+      }
+      const chatRef = doc(db, 'chats', 'dm_' + [user.uid, targetUser.uid].sort().join('_'));
+      const request: Chat = {
+        id: chatRef.id,
+        type: 'dm',
+        name: user.displayName + ' & ' + targetUser.displayName,
+        participants: [user.uid, targetUser.uid],
+        participantsDetails: {
+          [user.uid]: { displayName: user.displayName, photoURL: user.photoURL || '' },
+          [targetUser.uid]: { displayName: targetUser.displayName, photoURL: targetUser.photoURL || '' },
+        },
+        requestStatus: 'pending',
+        requestSenderId: user.uid,
+        requestReceiverId: targetUser.uid,
+        approvalVersion: 1,
+        lastMessage: 'Chat request sent',
+      };
+
+      const result = await runTransaction(db, async transaction => {
+        const current = await transaction.get(chatRef);
+        if (current.exists()) return { chat: { ...current.data(), id: chatRef.id } as Chat, sent: false };
+        transaction.set(chatRef, { ...request, createdAt: serverTimestamp(), lastMessageAt: serverTimestamp() });
+        return { chat: request, sent: true };
+      });
+      openChat(result.chat);
+      if (result.sent) showNotification('Chat request sent to ' + targetUser.displayName + '.');
+    } catch (error) {
+      console.error('Could not open direct chat:', error);
+      showNotification('Could not open the chat request.');
+    }
+  };
+
+  const respondToChatRequest = async (chatId: string, action: 'accept' | 'decline' | 'cancel') => {
+    if (!user) return;
+    try {
+      await auth.authStateReady();
+      if (!user.authUid || auth.currentUser?.uid !== user.authUid) {
+        showNotification('Create a new Chat120 ID to respond to requests.');
         return;
       }
 
-      // Check Firestore
-      const q = query(
-        collection(db, 'chats'),
-        where('type', '==', 'dm'),
-        where('participants', 'array-contains', user.uid)
-      );
-      const snap = await getDocs(q);
-      const foundDoc = snap.docs.find(d => (d.data() as Chat).participants.includes(targetUser.uid));
-
-      if (foundDoc) {
-        const chatData = { id: foundDoc.id, ...foundDoc.data() } as Chat;
-        setActiveChat(chatData);
-        setSearchQuery('');
-        setShowFindPeopleModal(false);
-        return;
-      }
-
-      const participantsDetails = {
-        [user.uid]: { displayName: user.displayName, photoURL: user.photoURL || '' },
-        [targetUser.uid]: { displayName: targetUser.displayName, photoURL: targetUser.photoURL || '' }
-      };
-
-      const newChatRef = await addDoc(collection(db, 'chats'), {
-        type: 'dm',
-        name: `${user.displayName} & ${targetUser.displayName}`,
-        participants: [user.uid, targetUser.uid],
-        participantsDetails,
-        requestStatus: 'accepted',
-        requestSenderId: user.uid,
-        requestReceiverId: targetUser.uid,
-        lastMessage: '👋 Chat started',
-        lastMessageAt: serverTimestamp(),
-        createdAt: serverTimestamp(),
+      const chatRef = doc(db, 'chats', chatId);
+      await runTransaction(db, async transaction => {
+        const snapshot = await transaction.get(chatRef);
+        const chat = snapshot.data() as Chat | undefined;
+        const actor = action === 'cancel' ? chat?.requestSenderId : chat?.requestReceiverId;
+        if (!chat || chat.approvalVersion !== 1 || !needsChatApproval(chat) || actor !== user.uid) {
+          throw new Error('This request is no longer available.');
+        }
+        if (action === 'accept') {
+          transaction.update(chatRef, {
+            requestStatus: 'accepted',
+            acceptedAt: serverTimestamp(),
+            lastMessage: 'Chat request accepted',
+            lastMessageAt: serverTimestamp(),
+          });
+        } else {
+          transaction.delete(chatRef);
+        }
       });
 
-      const newChatObj: Chat = {
-        id: newChatRef.id,
-        type: 'dm',
-        name: `${user.displayName} & ${targetUser.displayName}`,
-        participants: [user.uid, targetUser.uid],
-        participantsDetails,
-        requestStatus: 'accepted',
-        requestSenderId: user.uid,
-        requestReceiverId: targetUser.uid,
-        lastMessage: '👋 Chat started'
-      };
-
-      setUsersCache(prev => ({
-        ...prev,
-        [targetUser.uid]: { displayName: targetUser.displayName, photoURL: targetUser.photoURL }
-      }));
-
-      setActiveChat(newChatObj);
-      setSearchQuery('');
-      setShowFindPeopleModal(false);
-      showNotification(`Chat opened with ${targetUser.displayName}!`);
-    } catch (err) {
-      console.error('Failed to open chat', err);
-      showNotification('Could not open chat.');
+      if (action !== 'accept') setActiveChat(prev => prev?.id === chatId ? null : prev);
+      showNotification(action === 'accept' ? 'Chat request accepted.' : action === 'decline' ? 'Chat request declined.' : 'Chat request canceled.');
+    } catch (error) {
+      console.error('Could not respond to chat request:', error);
+      showNotification('Could not update that chat request. It may have already changed.');
     }
   };
 
-  const handleAcceptChatRequest = async (chatId: string) => {
-    if (!user) return;
-    try {
-      await updateDoc(doc(db, 'chats', chatId), {
-        requestStatus: 'accepted',
-        acceptedAt: serverTimestamp(),
-        lastMessage: '🤝 Chat request accepted',
-        lastMessageAt: serverTimestamp(),
-      });
-
-      // System notification message in the chat
-      await addDoc(collection(db, 'chats', chatId, 'messages'), {
-        chatId,
-        senderId: 'system',
-        senderName: 'System',
-        text: '🤝 Chat request accepted! You can now send end-to-end encrypted messages and make voice calls.',
-        type: 'text',
-        createdAt: serverTimestamp(),
-      });
-
-      setActiveChat(prev => (prev?.id === chatId ? { ...prev, requestStatus: 'accepted' } : prev));
-      showNotification('Chat request accepted! You can now chat.');
-    } catch (err) {
-      console.error('Failed to accept chat request:', err);
-      showNotification('Failed to accept request.');
-    }
-  };
-
-  const handleDeclineChatRequest = async (chatId: string) => {
-    if (!user) return;
-    try {
-      await deleteDoc(doc(db, 'chats', chatId));
-      if (activeChat?.id === chatId) {
-        setActiveChat(null);
-      }
-      showNotification('Chat request declined.');
-    } catch (err) {
-      console.error('Failed to decline chat request:', err);
-      showNotification('Failed to decline request.');
-    }
-  };
-
-  const handleCancelChatRequest = async (chatId: string) => {
-    if (!user) return;
-    try {
-      await deleteDoc(doc(db, 'chats', chatId));
-      if (activeChat?.id === chatId) {
-        setActiveChat(null);
-      }
-      showNotification('Chat request canceled.');
-    } catch (err) {
-      console.error('Failed to cancel chat request:', err);
-      showNotification('Failed to cancel request.');
-    }
-  };
+  const handleAcceptChatRequest = (chatId: string) => respondToChatRequest(chatId, 'accept');
+  const handleDeclineChatRequest = (chatId: string) => respondToChatRequest(chatId, 'decline');
+  const handleCancelChatRequest = (chatId: string) => respondToChatRequest(chatId, 'cancel');
 
   const handleAddMemberToGroup = async (targetUser: UserProfile) => {
     if (!activeChat || !user) return;
@@ -4033,15 +4012,7 @@ export default function App() {
   const handleSendVoiceNote = async (audioBlob: Blob, duration: number) => {
     if (!activeChat || !user) return;
 
-    // Auto-accept request upon sending
-    if (activeChat.type === 'dm' && activeChat.requestStatus === 'pending') {
-      try {
-        await updateDoc(doc(db, 'chats', activeChat.id), { requestStatus: 'accepted' });
-        setActiveChat(prev => prev ? { ...prev, requestStatus: 'accepted' } : null);
-      } catch (e) {
-        console.warn('Auto accept voice note warning:', e);
-      }
-    }
+    if (warnIfChatNeedsApproval(activeChat)) return;
 
     // Block guard
     if (activeChat.type === 'dm') {
@@ -4286,15 +4257,7 @@ export default function App() {
     e?.preventDefault();
     if (!newMessage.trim() || !activeChat || !user) return;
 
-    // Auto-accept request upon sending
-    if (activeChat.type === 'dm' && activeChat.requestStatus === 'pending') {
-      try {
-        await updateDoc(doc(db, 'chats', activeChat.id), { requestStatus: 'accepted' });
-        setActiveChat(prev => prev ? { ...prev, requestStatus: 'accepted' } : null);
-      } catch (e) {
-        console.warn('Auto accept message warning:', e);
-      }
-    }
+    if (warnIfChatNeedsApproval(activeChat)) return;
 
     // Block guard
     if (activeChat.type === 'dm') {
@@ -4373,7 +4336,7 @@ export default function App() {
     if (!activeChat || !user || !codeData.code.trim()) return;
 
     // Request guard
-    if (activeChat.type === 'dm' && activeChat.requestStatus === 'pending') {
+    if (needsChatApproval(activeChat)) {
       showNotification(activeChat.requestSenderId === user.uid ? "Waiting for user to accept your chat request." : "Please accept the chat request to send code.");
       return;
     }
@@ -4464,6 +4427,12 @@ export default function App() {
 
   const executeUpload = (item: MediaUploadItem) => {
     if (!user || uploadTasksRef.current[item.id]) return;
+    const chat = chats.find(entry => entry.id === item.chatId) ?? (activeChat?.id === item.chatId ? activeChat : null);
+    if (!chat || warnIfChatNeedsApproval(chat)) {
+      setActiveUploads(prev => prev.filter(upload => upload.id !== item.id));
+      if (item.previewUrl.startsWith('blob:')) URL.revokeObjectURL(item.previewUrl);
+      return;
+    }
 
     const sessionExpired = () => Boolean(user.expiresAt && Date.now() >= user.expiresAt);
     if (purgeInProgressRef.current || sessionExpired()) {
@@ -4596,7 +4565,7 @@ export default function App() {
     if (!fileList || fileList.length === 0 || !activeChat || !user) return;
 
     // Request guard
-    if (activeChat.type === 'dm' && activeChat.requestStatus === 'pending') {
+    if (needsChatApproval(activeChat)) {
       showNotification(activeChat.requestSenderId === user.uid ? "Waiting for user to accept your chat request." : "Please accept the chat request to send files.");
       if (e.target) e.target.value = '';
       return;
@@ -4681,6 +4650,7 @@ export default function App() {
 
   const handleInputPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
     if (!activeChat || !user) return;
+    if (warnIfChatNeedsApproval(activeChat)) return;
     const items = e.clipboardData?.items;
     if (!items || items.length === 0) return;
 
@@ -4850,62 +4820,14 @@ export default function App() {
     }
 
     try {
-      // Check if DM already exists
-      const q = query(
-        collection(db, 'chats'),
-        where('type', '==', 'dm'),
-        where('participants', 'array-contains', user.uid)
-      );
-      const snapshot = await getDocs(q);
-      let existingChat = snapshot.docs.find(doc => doc.data().participants.includes(scannedUid));
-
-      if (existingChat) {
-        const chatData = existingChat.data() as Chat;
-        setActiveChat({ id: existingChat.id, ...chatData });
-      } else {
-        // Get scanned user's info
-        const userDoc = await getDoc(doc(db, 'users', scannedUid));
-        const scannedUser = userDoc.data();
-        const scannedName = scannedUser?.displayName || `User_${scannedUid.slice(0, 5)}`;
-        
-        const participantsDetails = {
-          [user.uid]: { displayName: user.displayName, photoURL: user.photoURL || '' },
-          [scannedUid]: { displayName: scannedName, photoURL: scannedUser?.photoURL || '' }
-        };
-
-        const chatRef = await addDoc(collection(db, 'chats'), {
-          type: 'dm',
-          name: `${user.displayName} & ${scannedName}`,
-          participants: [user.uid, scannedUid],
-          participantsDetails,
-          requestStatus: 'pending',
-          requestSenderId: user.uid,
-          requestReceiverId: scannedUid,
-          lastMessage: '👋 Chat request sent via QR',
-          lastMessageAt: serverTimestamp(),
-          createdAt: serverTimestamp(),
-        });
-
-        setUsersCache(prev => ({
-          ...prev,
-          [scannedUid]: { displayName: scannedName, photoURL: scannedUser?.photoURL }
-        }));
-
-        setActiveChat({ 
-          id: chatRef.id, 
-          type: 'dm', 
-          name: `${user.displayName} & ${scannedName}`, 
-          participants: [user.uid, scannedUid],
-          participantsDetails,
-          requestStatus: 'pending',
-          requestSenderId: user.uid,
-          requestReceiverId: scannedUid,
-          lastMessage: '👋 Chat request sent via QR'
-        });
-        showNotification(`Chat request sent to ${scannedName}!`);
+      const profile = await getDocFromServer(doc(db, 'users', scannedUid));
+      if (!profile.exists()) {
+        showNotification('That Chat120 ID is unavailable.');
+        return;
       }
+      await handleStartDirectChat(profile.data() as UserProfile);
     } catch (error) {
-      console.error('Failed to start DM', error);
+      console.error('Could not look up QR contact:', error);
       showNotification('Could not connect with user.');
     }
   };
@@ -4916,7 +4838,7 @@ export default function App() {
     const otherUid = activeChat.participants.find(p => p !== user.uid);
 
     if (!isGroup && otherUid) {
-      if (activeChat.requestStatus === 'pending') {
+      if (needsChatApproval(activeChat)) {
         showNotification('Voice call will be available once the chat request is accepted.');
         return;
       }
@@ -5444,7 +5366,7 @@ export default function App() {
 
           {/* Quick Filter Tabs (All / Direct / Groups / Requests) */}
           {(() => {
-            const incomingRequestsCount = chats.filter(c => c.type === 'dm' && c.requestStatus === 'pending' && c.requestReceiverId === user.uid).length;
+            const incomingRequestsCount = chats.filter(c => needsChatApproval(c) && c.requestReceiverId === user.uid).length;
             return (
               <>
                 <div className="flex items-center gap-1.5 px-0.5 overflow-x-auto no-scrollbar">
@@ -5526,10 +5448,10 @@ export default function App() {
               <div className="space-y-1 max-h-48 overflow-y-auto pr-0.5 custom-scrollbar">
                 {searchedUsers.map((su) => {
                   const existingChat = chats.find(c => c.type === 'dm' && c.participants.includes(su.uid));
-                  const isPending = existingChat?.requestStatus === 'pending';
+                  const isPending = existingChat ? needsChatApproval(existingChat) : false;
                   const isSender = isPending && existingChat?.requestSenderId === user.uid;
                   const isReceiver = isPending && existingChat?.requestReceiverId === user.uid;
-                  const isAccepted = existingChat && (!existingChat.requestStatus || existingChat.requestStatus === 'accepted');
+                  const isAccepted = existingChat && !needsChatApproval(existingChat);
 
                   const now = Date.now();
                   const timeLeft = su.expiresAt ? Math.max(0, Math.floor((su.expiresAt - now) / 60000)) : 120;
@@ -5612,7 +5534,7 @@ export default function App() {
           ) : (() => {
             const filteredChats = chats.filter(c => {
               if (chatFilter === 'requests') {
-                return c.type === 'dm' && c.requestStatus === 'pending' && c.requestReceiverId === user.uid;
+                return needsChatApproval(c) && c.requestReceiverId === user.uid;
               }
               if (chatFilter === 'direct' && c.type !== 'dm') return false;
               if (chatFilter === 'group' && c.type !== 'group') return false;
@@ -5757,7 +5679,7 @@ export default function App() {
             ) : (() => {
               const otherUid = activeChat.type === 'dm' ? activeChat.participants.find(p => p !== user.uid) : undefined;
               const isBlockedByMe = otherUid ? (user.blockedUsers?.includes(otherUid) || false) : false;
-              const isChatPending = activeChat.type === 'dm' && activeChat.requestStatus === 'pending';
+              const isChatPending = needsChatApproval(activeChat);
               const isRequestReceiver = isChatPending && activeChat.requestReceiverId === user.uid;
               const isRequestSender = isChatPending && activeChat.requestSenderId === user.uid;
 
@@ -6031,9 +5953,9 @@ export default function App() {
 
                 {visibleMessages.length === 0 && (() => {
                   const otherUid = activeChat.type === 'dm' ? activeChat.participants.find(p => p !== user.uid) : undefined;
-                  const isChatPending = activeChat.type === 'dm' && activeChat.requestStatus === 'pending';
-                  const isRequestReceiver = isChatPending && activeChat.requestReceiverId === user.uid;
-                  const isRequestSender = isChatPending && activeChat.requestSenderId === user.uid;
+                  const isChatPending = needsChatApproval(activeChat);
+                  const isRequestReceiver = isChatPending && activeChat.approvalVersion === 1 && activeChat.requestReceiverId === user.uid;
+                  const isRequestSender = isChatPending && activeChat.approvalVersion === 1 && activeChat.requestSenderId === user.uid;
                   const headerDisplayName = getChatDisplayName(activeChat, user.uid, otherUid ? usersCache[otherUid]?.displayName : undefined);
                   const headerAvatarUrl = getChatAvatar(activeChat, user.uid, otherUid ? usersCache[otherUid]?.photoURL : undefined);
 
@@ -6204,7 +6126,7 @@ export default function App() {
             {(() => {
               const otherUid = activeChat.type === 'dm' ? activeChat.participants.find(p => p !== user.uid) : undefined;
               const isBlockedByMe = otherUid ? (user.blockedUsers?.includes(otherUid) || false) : false;
-              const isChatPending = activeChat.type === 'dm' && activeChat.requestStatus === 'pending';
+              const isChatPending = needsChatApproval(activeChat);
               const isRequestReceiver = isChatPending && activeChat.requestReceiverId === user.uid;
               const isRequestSender = isChatPending && activeChat.requestSenderId === user.uid;
               const headerDisplayName = getChatDisplayName(activeChat, user.uid, otherUid ? usersCache[otherUid]?.displayName : undefined);
@@ -6224,6 +6146,14 @@ export default function App() {
                       Unblock
                     </button>
                   </div>
+                );
+              }
+
+              if (isChatPending && activeChat.approvalVersion !== 1) {
+                return (
+                  <p className="bg-[#202c33] p-4 text-sm text-[#e9edef]">
+                    This older chat needs a new request. Both people need a current Chat120 ID.
+                  </p>
                 );
               }
 
@@ -6274,6 +6204,8 @@ export default function App() {
                   </div>
                 );
               }
+
+              if (isChatPending) return null;
 
               if (isRecordingVoiceNote) {
                 return (
