@@ -172,24 +172,17 @@ export async function sliceFileIntoBase64Chunks(file: Blob): Promise<string[]> {
   return chunks;
 }
 
-export function assembleChunksToBlobUrl(chunks: string[], mimeType: string): string {
-  try {
-    const byteArrays: Uint8Array[] = [];
-    for (const chunk of chunks) {
-      const base64Data = chunk.includes(',') ? chunk.split(',')[1] : chunk;
-      const binary = atob(base64Data);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-      byteArrays.push(bytes);
+export function assembleChunksToBlob(chunks: string[], mimeType: string): Blob {
+  const byteArrays = chunks.map(chunk => {
+    const base64Data = chunk.includes(',') ? chunk.slice(chunk.indexOf(',') + 1) : chunk;
+    const binary = atob(base64Data);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
     }
-    const blob = new Blob(byteArrays, { type: mimeType });
-    return URL.createObjectURL(blob);
-  } catch (err) {
-    console.warn('Failed to assemble chunks to blob URL', err);
-    return '';
-  }
+    return bytes;
+  });
+  return new Blob(byteArrays, { type: mimeType });
 }
 
 /**

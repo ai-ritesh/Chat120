@@ -106,7 +106,7 @@ import {
   MessageUploadingMedia, 
   ComposerUploadTray,
   sliceFileIntoBase64Chunks,
-  assembleChunksToBlobUrl
+  assembleChunksToBlob
 } from './components/MediaUploadUI';
 import { 
   OfficeFileCard, 
@@ -116,6 +116,7 @@ import {
   getOfficeFileInfo, 
   OfficeIcon 
 } from './components/OfficeFileViewer';
+import { MAX_SPREADSHEET_PREVIEW_BYTES, readSpreadsheetPreview, type SpreadsheetSheetPreview } from './lib/spreadsheetPreview';
 import { 
   getAvatarUrl, 
   ANIMAL_AVATARS, 
@@ -1184,7 +1185,7 @@ const MessageBubble: React.FC<{
   uploadItem?: MediaUploadItem;
   onCancelUpload?: (uploadId: string) => void;
   onRetryUpload?: (uploadId: string) => void;
-  onOpenSpreadsheet?: (fileName: string, csvText: string, downloadUrl?: string) => void;
+  onOpenSpreadsheet?: (fileName: string, sheets: SpreadsheetSheetPreview[], downloadUrl?: string) => void;
   onOpenTextDoc?: (fileName: string, textContent: string, downloadUrl?: string) => void;
   onOpenDocDetails?: (fileName: string, fileSize?: number, downloadUrl?: string) => void;
 }> = ({ 
@@ -1211,108 +1212,118 @@ const MessageBubble: React.FC<{
   const [showFilePreview, setShowFilePreview] = useState(false);
   const [chunkedMediaUrl, setChunkedMediaUrl] = useState<string | null>(null);
   const [isLoadingChunked, setIsLoadingChunked] = useState(false);
+  const attachmentMounted = useRef(false);
+  useEffect(() => {
+    attachmentMounted.current = true;
+    return () => { attachmentMounted.current = false; };
+  }, []);
   useEffect(() => () => {
     if (chunkedMediaUrl) URL.revokeObjectURL(chunkedMediaUrl);
   }, [chunkedMediaUrl]);
   const reactionEmojis = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
 
-  const handleLoadChunkedMedia = async () => {
-    if (chunkedMediaUrl || isLoadingChunked || !message.isChunked || !message.chatId) return;
+  const chunkLoadRef = useRef<Promise<string> | null>(null);
+  const [attachmentError, setAttachmentError] = useState('');
+  const [isLoadingSpreadsheet, setIsLoadingSpreadsheet] = useState(false);
+
+  const loadChunkedMediaUrl = () => {
+    if (chunkedMediaUrl) return Promise.resolve(chunkedMediaUrl);
+    if (chunkLoadRef.current) return chunkLoadRef.current;
+    if (!message.isChunked || !message.chatId) return Promise.reject(new Error('The attachment is unavailable.'));
+
     setIsLoadingChunked(true);
-    try {
-      const chunksSnap = await getDocs(query(
+    chunkLoadRef.current = (async () => {
+      const snapshot = await getDocs(query(
         collection(db, 'chats', message.chatId, 'messages', message.id, 'chunks'),
         orderBy('index', 'asc')
       ));
-      const chunkDataList = chunksSnap.docs.map(d => d.data().data as string);
-      if (message.totalChunks !== undefined && chunkDataList.length !== message.totalChunks) {
-        throw new Error('Some attachment data is unavailable.');
+      const chunks = snapshot.docs.map(chunk => chunk.data());
+      if (!chunks.length || chunks.some((chunk, index) => chunk.index !== index) ||
+        (message.totalChunks !== undefined && chunks.length !== message.totalChunks)) {
+        throw new Error('Some attachment data is missing. Ask the sender to share the original file again.');
       }
       const mime = message.mediaMimeType || (message.type === 'video' ? 'video/mp4' : 'application/octet-stream');
-      const assembledUrl = assembleChunksToBlobUrl(chunkDataList, mime);
-      setChunkedMediaUrl(assembledUrl);
-    } catch (e) {
-      console.error('Failed to load chunked media:', e);
-    } finally {
+      const blob = assembleChunksToBlob(chunks.map(chunk => chunk.data as string), mime);
+      if (message.type !== 'image' && message.fileSize !== undefined && blob.size !== message.fileSize) {
+        throw new Error('The attachment is incomplete. Ask the sender to share the original file again.');
+      }
+      if (!attachmentMounted.current) throw new Error('The attachment is no longer open.');
+      const url = URL.createObjectURL(blob);
+      setChunkedMediaUrl(url);
+      return url;
+    })().finally(() => {
+      chunkLoadRef.current = null;
       setIsLoadingChunked(false);
+    });
+    return chunkLoadRef.current;
+  };
+
+  const resolveFileUrl = async () => {
+    if (message.isChunked) return loadChunkedMediaUrl();
+    if (message.fileUrl) return message.fileUrl;
+    throw new Error('The attachment is unavailable.');
+  };
+
+  const handleLoadChunkedMedia = async () => {
+    setAttachmentError('');
+    try {
+      await loadChunkedMediaUrl();
+    } catch (error) {
+      setAttachmentError(error instanceof Error ? error.message : 'Could not load the attachment.');
+    }
+  };
+
+  const handleDownloadChunkedFile = async () => {
+    setAttachmentError('');
+    try {
+      const url = await loadChunkedMediaUrl();
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = message.fileName || 'Attachment';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } catch (error) {
+      setAttachmentError(error instanceof Error ? error.message : 'Could not download the attachment.');
     }
   };
 
   const handlePreviewSpreadsheet = async () => {
-    if (message.textContent) {
-      onOpenSpreadsheet?.(message.fileName || 'Spreadsheet.csv', message.textContent, chunkedMediaUrl || message.fileUrl);
+    if (isLoadingSpreadsheet) return;
+    setAttachmentError('');
+    if (message.fileSize !== undefined && message.fileSize > MAX_SPREADSHEET_PREVIEW_BYTES) {
+      setAttachmentError('This spreadsheet is too large to preview. Download it to open the full file.');
       return;
     }
-    const targetUrl = chunkedMediaUrl || message.fileUrl;
-    if (targetUrl) {
-      try {
-        const res = await fetch(targetUrl);
-        const text = await res.text();
-        onOpenSpreadsheet?.(message.fileName || 'Spreadsheet.csv', text, targetUrl);
-        return;
-      } catch (err) {
-        console.warn('Failed to fetch file text', err);
-      }
-    }
-    if (message.isChunked && !chunkedMediaUrl) {
-      setIsLoadingChunked(true);
-      try {
-        const chunksSnap = await getDocs(query(
-          collection(db, 'chats', message.chatId, 'messages', message.id, 'chunks'),
-          orderBy('index', 'asc')
-        ));
-        const chunkDataList = chunksSnap.docs.map(d => d.data().data as string);
-        const assembledUrl = assembleChunksToBlobUrl(chunkDataList, 'text/csv');
-        setChunkedMediaUrl(assembledUrl);
-        const res = await fetch(assembledUrl);
-        const text = await res.text();
-        onOpenSpreadsheet?.(message.fileName || 'Spreadsheet.csv', text, assembledUrl);
-      } catch {
-        onOpenDocDetails?.(message.fileName || 'Spreadsheet', message.fileSize, chunkedMediaUrl || message.fileUrl);
-      } finally {
-        setIsLoadingChunked(false);
-      }
-    } else {
-      onOpenDocDetails?.(message.fileName || 'Spreadsheet', message.fileSize, chunkedMediaUrl || message.fileUrl);
+    setIsLoadingSpreadsheet(true);
+    try {
+      const downloadUrl = await resolveFileUrl();
+      const response = await fetch(downloadUrl);
+      if (!response.ok) throw new Error('Could not load the spreadsheet.');
+      const fileName = message.fileName || 'Spreadsheet.xlsx';
+      const sheets = await readSpreadsheetPreview(await response.blob(), fileName);
+      if (attachmentMounted.current) onOpenSpreadsheet?.(fileName, sheets, downloadUrl);
+    } catch (error) {
+      console.warn('Could not preview spreadsheet:', error);
+      setAttachmentError('Could not preview this spreadsheet. Download it and open it in Excel.');
+    } finally {
+      setIsLoadingSpreadsheet(false);
     }
   };
 
   const handlePreviewTextDoc = async () => {
-    if (message.textContent) {
-      onOpenTextDoc?.(message.fileName || 'Document.txt', message.textContent, chunkedMediaUrl || message.fileUrl);
-      return;
-    }
-    const targetUrl = chunkedMediaUrl || message.fileUrl;
-    if (targetUrl) {
-      try {
-        const res = await fetch(targetUrl);
-        const text = await res.text();
-        onOpenTextDoc?.(message.fileName || 'Document.txt', text, targetUrl);
-        return;
-      } catch (err) {
-        console.warn('Failed to fetch file text', err);
+    setAttachmentError('');
+    try {
+      const downloadUrl = await resolveFileUrl();
+      let text = message.textContent;
+      if (text == null) {
+        const response = await fetch(downloadUrl);
+        if (!response.ok) throw new Error('Could not load the document.');
+        text = await response.text();
       }
-    }
-    if (message.isChunked && !chunkedMediaUrl) {
-      setIsLoadingChunked(true);
-      try {
-        const chunksSnap = await getDocs(query(
-          collection(db, 'chats', message.chatId, 'messages', message.id, 'chunks'),
-          orderBy('index', 'asc')
-        ));
-        const chunkDataList = chunksSnap.docs.map(d => d.data().data as string);
-        const assembledUrl = assembleChunksToBlobUrl(chunkDataList, 'text/plain');
-        setChunkedMediaUrl(assembledUrl);
-        const res = await fetch(assembledUrl);
-        const text = await res.text();
-        onOpenTextDoc?.(message.fileName || 'Document.txt', text, assembledUrl);
-      } catch {
-        onOpenDocDetails?.(message.fileName || 'Document', message.fileSize, chunkedMediaUrl || message.fileUrl);
-      } finally {
-        setIsLoadingChunked(false);
-      }
-    } else {
-      onOpenDocDetails?.(message.fileName || 'Document', message.fileSize, chunkedMediaUrl || message.fileUrl);
+      if (attachmentMounted.current) onOpenTextDoc?.(message.fileName || 'Document.txt', text, downloadUrl);
+    } catch {
+      setAttachmentError('Could not preview the document.');
     }
   };
 
@@ -1502,7 +1513,8 @@ const MessageBubble: React.FC<{
             downloadUrl={chunkedMediaUrl || message.fileUrl}
             isChunked={message.isChunked}
             isLoadingChunked={isLoadingChunked}
-            onDownloadChunked={handleLoadChunkedMedia}
+            onDownloadChunked={handleDownloadChunkedFile}
+            isLoadingSpreadsheet={isLoadingSpreadsheet}
             onPreviewSpreadsheet={handlePreviewSpreadsheet}
             onPreviewText={handlePreviewTextDoc}
             onOpenDetails={() => {
@@ -1510,6 +1522,8 @@ const MessageBubble: React.FC<{
             }}
           />
         )}
+
+        {attachmentError && <p role="alert" className="mb-2 text-xs text-amber-300">{attachmentError}</p>}
 
         {/* Standard Text (if not a standalone code block or voice note) */}
         {!parsedMarkdownCode && message.type !== 'code' && message.type !== 'audio' && message.text && (
@@ -3003,7 +3017,7 @@ export default function App() {
   const [detectedLargeCode, setDetectedLargeCode] = useState<string | null>(null);
 
   // Office Document Viewers (Excel, PowerPoint, Word, PDF, Text)
-  const [officeSpreadsheetData, setOfficeSpreadsheetData] = useState<{ fileName: string; csvText: string; downloadUrl?: string } | null>(null);
+  const [officeSpreadsheetData, setOfficeSpreadsheetData] = useState<{ fileName: string; sheets: SpreadsheetSheetPreview[]; downloadUrl?: string } | null>(null);
   const [officeTextData, setOfficeTextData] = useState<{ fileName: string; textContent: string; downloadUrl?: string } | null>(null);
   const [officeDocDetails, setOfficeDocDetails] = useState<{ fileName: string; fileSize?: number; downloadUrl?: string } | null>(null);
 
@@ -4462,7 +4476,7 @@ export default function App() {
         const optimized = item.fileType === 'image' ? await optimizeImageFile(item.file, 1200, 0.78) : null;
         const contents = optimized?.blob ?? item.file;
         const officeInfo = item.fileType === 'file' ? getOfficeFileInfo(item.fileName) : null;
-        const textContent = officeInfo?.isTextDoc && item.fileSize <= 350 * 1024
+        const textContent = officeInfo?.isTextDoc && !officeInfo.isSpreadsheet && item.fileSize <= 350 * 1024
           ? await item.file.text().catch(() => null)
           : null;
         const defaultText = item.fileType === 'image' ? '📷 Photo' : item.fileType === 'video' ? '🎥 Video' : `📄 ${item.fileName}`;
@@ -6064,7 +6078,7 @@ export default function App() {
                         isOwn={msg.senderId === user.uid} 
                         onImageClick={(url) => setLightboxImage(url)}
                         onOpenFullscreenCode={(codeData) => setFullscreenCodeData(codeData)}
-                        onOpenSpreadsheet={(fileName, csvText, downloadUrl) => setOfficeSpreadsheetData({ fileName, csvText, downloadUrl })}
+                        onOpenSpreadsheet={(fileName, sheets, downloadUrl) => setOfficeSpreadsheetData({ fileName, sheets, downloadUrl })}
                         onOpenTextDoc={(fileName, textContent, downloadUrl) => setOfficeTextData({ fileName, textContent, downloadUrl })}
                         onOpenDocDetails={(fileName, fileSize, downloadUrl) => setOfficeDocDetails({ fileName, fileSize, downloadUrl })}
                         onReact={(msgId, emoji) => handleToggleReaction(msgId, emoji)}
@@ -7257,7 +7271,8 @@ export default function App() {
           <OfficeSpreadsheetModal
             onClose={() => setOfficeSpreadsheetData(null)}
             fileName={officeSpreadsheetData.fileName}
-            csvText={officeSpreadsheetData.csvText}
+            sheets={officeSpreadsheetData.sheets}
+            key={officeSpreadsheetData.downloadUrl}
             downloadUrl={officeSpreadsheetData.downloadUrl}
             showNotification={showNotification}
           />

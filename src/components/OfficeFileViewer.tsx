@@ -1,3 +1,4 @@
+import type { SpreadsheetSheetPreview } from '../lib/spreadsheetPreview';
 import React, { useState, useMemo } from 'react';
 import { 
   Download, 
@@ -269,76 +270,23 @@ export const OfficeIcon: React.FC<{
   }
 };
 
-/**
- * Fast RFC-4180 compliant CSV & TSV parser for in-app spreadsheet previewing.
- */
-export function parseDelimitedText(text: string, delimiter?: string): { headers: string[]; rows: string[][] } {
-  if (!text || !text.trim()) {
-    return { headers: [], rows: [] };
-  }
+const EMPTY_SHEET: SpreadsheetSheetPreview = { name: '', headers: [], rows: [], csvText: '', truncated: false };
 
-  // Detect comma or tab
-  const delim = delimiter || (text.indexOf('\t') !== -1 && text.indexOf('\t') < text.indexOf('\n') ? '\t' : ',');
-
-  const lines = text.split(/\r\n|\n|\r/);
-  const parsedRows: string[][] = [];
-
-  for (const line of lines) {
-    if (!line.trim()) continue;
-
-    const row: string[] = [];
-    let insideQuotes = false;
-    let entry = '';
-
-    for (let i = 0; i < line.length; i++) {
-      const char = line[i];
-      if (char === '"') {
-        if (insideQuotes && line[i + 1] === '"') {
-          entry += '"';
-          i++;
-        } else {
-          insideQuotes = !insideQuotes;
-        }
-      } else if (char === delim && !insideQuotes) {
-        row.push(entry.trim());
-        entry = '';
-      } else {
-        entry += char;
-      }
-    }
-    row.push(entry.trim());
-    parsedRows.push(row);
-  }
-
-  if (parsedRows.length === 0) {
-    return { headers: [], rows: [] };
-  }
-
-  const headers = parsedRows[0];
-  const rows = parsedRows.slice(1);
-  return { headers, rows };
-}
-
-/**
- * Interactive In-App SpreadSheet Table Viewer Modal:
- * Allows exploring Excel CSV/TSV data directly in chat with filtering, row sorting, and cell selection.
- */
 export const OfficeSpreadsheetModal: React.FC<{
   fileName: string;
-  csvText?: string;
+  sheets: SpreadsheetSheetPreview[];
   downloadUrl?: string;
   onClose: () => void;
   showNotification?: (msg: string) => void;
-}> = ({ fileName, csvText = '', downloadUrl, onClose, showNotification }) => {
+}> = ({ fileName, sheets, downloadUrl, onClose, showNotification }) => {
   const [filterQuery, setFilterQuery] = useState('');
   const [copied, setCopied] = useState(false);
   const [sortCol, setSortCol] = useState<number | null>(null);
   const [sortAsc, setSortAsc] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
-  const { headers, rows } = useMemo(() => {
-    return parseDelimitedText(csvText);
-  }, [csvText]);
+  const [sheetIndex, setSheetIndex] = useState(0);
+  const { headers, rows, csvText, truncated } = sheets[sheetIndex] ?? EMPTY_SHEET;
 
   const filteredRows = useMemo(() => {
     let result = rows;
@@ -434,7 +382,21 @@ export const OfficeSpreadsheetModal: React.FC<{
         </div>
 
         {/* Search & Filter Toolbar */}
-        <div className="px-4 py-2.5 bg-[#172228] border-b border-[#2a3942] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-4 py-2.5 bg-[#172228] border-b border-[#2a3942] flex flex-wrap items-center justify-between gap-3 shrink-0">
+          {sheets.length > 1 && (
+            <select
+              aria-label="Worksheet"
+              value={sheetIndex}
+              onChange={event => {
+                setSheetIndex(Number(event.target.value));
+                setSortCol(null);
+                setFilterQuery('');
+              }}
+              className="max-w-full rounded-lg border border-[#2a3942] bg-[#111b21] px-2 py-1.5 text-xs text-white"
+            >
+              {sheets.map((sheet, index) => <option key={sheet.name} value={index}>{sheet.name}</option>)}
+            </select>
+          )}
           <div className="relative flex-1 max-w-sm">
             <Search className="w-3.5 h-3.5 text-[#8696a0] absolute left-3 top-2.5" />
             <input 
@@ -447,6 +409,7 @@ export const OfficeSpreadsheetModal: React.FC<{
           </div>
           <div className="text-[11px] text-[#8696a0] shrink-0 font-mono">
             Showing {filteredRows.length} of {rows.length} rows
+            {truncated && ' · Download for the full sheet'}
           </div>
         </div>
 
@@ -738,6 +701,7 @@ export const OfficeFileCard: React.FC<{
   downloadUrl?: string;
   isChunked?: boolean;
   isLoadingChunked?: boolean;
+  isLoadingSpreadsheet?: boolean;
   onDownloadChunked?: () => void;
   onPreviewSpreadsheet?: () => void;
   onPreviewText?: () => void;
@@ -748,6 +712,7 @@ export const OfficeFileCard: React.FC<{
   downloadUrl,
   isChunked,
   isLoadingChunked,
+  isLoadingSpreadsheet,
   onDownloadChunked,
   onPreviewSpreadsheet,
   onPreviewText,
@@ -801,15 +766,16 @@ export const OfficeFileCard: React.FC<{
             <button
               type="button"
               onClick={onPreviewSpreadsheet}
-              className="p-2 bg-[#202c33]/90 hover:bg-[#2a3942] text-emerald-400 rounded-xl transition border border-emerald-500/30"
-              title="Preview Spreadsheet Table"
+              disabled={isLoadingSpreadsheet}
+              className="p-2 bg-[#202c33]/90 hover:bg-[#2a3942] text-emerald-400 rounded-xl transition border border-emerald-500/30 disabled:opacity-50"
+              title={isLoadingSpreadsheet ? 'Loading spreadsheet' : 'Preview Spreadsheet Table'}
             >
               <Table className="w-4 h-4" />
             </button>
           )}
 
           {/* In-app Text Document Preview */}
-          {info.isTextDoc && onPreviewText && (
+          {info.isTextDoc && !info.isSpreadsheet && onPreviewText && (
             <button
               type="button"
               onClick={onPreviewText}
