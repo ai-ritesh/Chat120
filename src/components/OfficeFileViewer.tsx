@@ -1,5 +1,5 @@
 import type { SpreadsheetSheetPreview } from '../lib/spreadsheetPreview';
-import React, { useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo } from 'react';
 import { 
   Download, 
   Eye, 
@@ -276,9 +276,21 @@ export const OfficeSpreadsheetModal: React.FC<{
   fileName: string;
   sheets: SpreadsheetSheetPreview[];
   downloadUrl?: string;
+  sourceFile?: File;
   onClose: () => void;
   showNotification?: (msg: string) => void;
-}> = ({ fileName, sheets, downloadUrl, onClose, showNotification }) => {
+}> = ({ fileName, sheets, downloadUrl, sourceFile, onClose, showNotification }) => {
+  const [localDownloadUrl, setLocalDownloadUrl] = useState<string>();
+  useEffect(() => {
+    if (!sourceFile) {
+      setLocalDownloadUrl(undefined);
+      return;
+    }
+    const url = URL.createObjectURL(sourceFile);
+    setLocalDownloadUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [sourceFile]);
+  const originalFileUrl = downloadUrl || localDownloadUrl;
   const [filterQuery, setFilterQuery] = useState('');
   const [copied, setCopied] = useState(false);
   const [sortCol, setSortCol] = useState<number | null>(null);
@@ -352,9 +364,9 @@ export const OfficeSpreadsheetModal: React.FC<{
             >
               {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
             </button>
-            {downloadUrl && (
+            {originalFileUrl && (
               <a
-                href={downloadUrl}
+                href={originalFileUrl}
                 download={fileName}
                 className="p-2 hover:bg-[#202c33] text-[#8696a0] hover:text-[#00a884] rounded-lg transition"
                 title="Download file"
@@ -737,14 +749,14 @@ export const OfficeFileCard: React.FC<{
         </div>
 
         {/* File Name & Office Label */}
-        <div 
-          onClick={onOpenDetails} 
-          className="flex-1 min-w-0 cursor-pointer"
+        <button
+          type="button"
+          onClick={info.isSpreadsheet && onPreviewSpreadsheet ? onPreviewSpreadsheet : onOpenDetails}
+          disabled={info.isSpreadsheet && isLoadingSpreadsheet}
+          className="flex-1 min-w-0 text-left disabled:opacity-50"
         >
-          <div className="flex items-center gap-1.5">
-            <p className="text-sm font-semibold text-[#e9edef] truncate hover:underline">{fileName || 'Attachment'}</p>
-          </div>
-          <div className="flex items-center gap-2 text-[11px] text-[#8696a0] mt-0.5">
+          <span className="block truncate text-sm font-semibold text-[#e9edef] hover:underline">{fileName || 'Attachment'}</span>
+          <span className="mt-0.5 flex items-center gap-2 text-[11px] text-[#8696a0]">
             <span className={cn("px-1.5 py-0.2 rounded font-bold text-[9px] uppercase tracking-wider", info.color.badgeBg)}>
               {info.extension}
             </span>
@@ -756,8 +768,8 @@ export const OfficeFileCard: React.FC<{
                   : `${(fileSize / 1024).toFixed(0)} KB`)
                 : info.label}
             </span>
-          </div>
-        </div>
+          </span>
+        </button>
 
         {/* Action Buttons: Preview & Download */}
         <div className="flex items-center gap-1.5 shrink-0">

@@ -1187,7 +1187,7 @@ const MessageBubble: React.FC<{
   onRetryUpload?: (uploadId: string) => void;
   onOpenSpreadsheet?: (fileName: string, sheets: SpreadsheetSheetPreview[], downloadUrl?: string) => void;
   onOpenTextDoc?: (fileName: string, textContent: string, downloadUrl?: string) => void;
-  onOpenDocDetails?: (fileName: string, fileSize?: number, downloadUrl?: string) => void;
+  onOpenDocDetails?: (fileName: string, fileSize?: number, downloadUrl?: string, onPreviewSpreadsheet?: () => void) => void;
 }> = ({ 
   message, 
   isOwn, 
@@ -1518,7 +1518,7 @@ const MessageBubble: React.FC<{
             onPreviewSpreadsheet={handlePreviewSpreadsheet}
             onPreviewText={handlePreviewTextDoc}
             onOpenDetails={() => {
-              onOpenDocDetails?.(message.fileName || 'Document', message.fileSize, chunkedMediaUrl || message.fileUrl);
+              onOpenDocDetails?.(message.fileName || 'Document', message.fileSize, chunkedMediaUrl || message.fileUrl, handlePreviewSpreadsheet);
             }}
           />
         )}
@@ -3017,9 +3017,21 @@ export default function App() {
   const [detectedLargeCode, setDetectedLargeCode] = useState<string | null>(null);
 
   // Office Document Viewers (Excel, PowerPoint, Word, PDF, Text)
-  const [officeSpreadsheetData, setOfficeSpreadsheetData] = useState<{ fileName: string; sheets: SpreadsheetSheetPreview[]; downloadUrl?: string } | null>(null);
+  const [officeSpreadsheetData, setOfficeSpreadsheetData] = useState<{
+    fileName: string;
+    sheets: SpreadsheetSheetPreview[];
+    downloadUrl?: string;
+    sourceFile?: File;
+  } | null>(null);
+  const [loadingUploadPreviewId, setLoadingUploadPreviewId] = useState<string | null>(null);
+  const uploadPreviewRequest = useRef<string | null>(null);
   const [officeTextData, setOfficeTextData] = useState<{ fileName: string; textContent: string; downloadUrl?: string } | null>(null);
-  const [officeDocDetails, setOfficeDocDetails] = useState<{ fileName: string; fileSize?: number; downloadUrl?: string } | null>(null);
+  const [officeDocDetails, setOfficeDocDetails] = useState<{
+    fileName: string;
+    fileSize?: number;
+    downloadUrl?: string;
+    onPreviewSpreadsheet?: () => void;
+  } | null>(null);
 
   // WhatsApp-style message deletion & selection mode states
   const [deleteConfirmMessage, setDeleteConfirmMessage] = useState<Message | null>(null);
@@ -3415,6 +3427,9 @@ export default function App() {
     setChats([]);
     setMessages([]);
     setActiveUploads([]);
+    uploadPreviewRequest.current = null;
+    setLoadingUploadPreviewId(null);
+    setOfficeSpreadsheetData(null);
     setShowProfileModal(false);
     setShowDeleteAccountConfirm(false);
   };
@@ -4564,6 +4579,29 @@ export default function App() {
 
     setActiveUploads(prev => prev.filter(u => u.id !== uploadId));
     showNotification('Upload cancelled');
+  };
+
+  const handlePreviewOutgoingSpreadsheet = async (item: MediaUploadItem) => {
+    if (uploadPreviewRequest.current) return;
+    uploadPreviewRequest.current = item.id;
+    setLoadingUploadPreviewId(item.id);
+    try {
+      const sheets = await readSpreadsheetPreview(item.file, item.fileName);
+      if (uploadPreviewRequest.current === item.id) {
+        setOfficeSpreadsheetData({ fileName: item.fileName, sheets, sourceFile: item.file });
+      }
+    } catch (error) {
+      if (uploadPreviewRequest.current === item.id) {
+        showNotification(error instanceof Error && item.file.size > MAX_SPREADSHEET_PREVIEW_BYTES
+          ? error.message
+          : 'Could not preview this spreadsheet. Open the original file in Excel.');
+      }
+    } finally {
+      if (uploadPreviewRequest.current === item.id) {
+        uploadPreviewRequest.current = null;
+        setLoadingUploadPreviewId(null);
+      }
+    }
   };
 
   const handleRetryUpload = (uploadId: string) => {
@@ -6080,7 +6118,9 @@ export default function App() {
                         onOpenFullscreenCode={(codeData) => setFullscreenCodeData(codeData)}
                         onOpenSpreadsheet={(fileName, sheets, downloadUrl) => setOfficeSpreadsheetData({ fileName, sheets, downloadUrl })}
                         onOpenTextDoc={(fileName, textContent, downloadUrl) => setOfficeTextData({ fileName, textContent, downloadUrl })}
-                        onOpenDocDetails={(fileName, fileSize, downloadUrl) => setOfficeDocDetails({ fileName, fileSize, downloadUrl })}
+                        onOpenDocDetails={(fileName, fileSize, downloadUrl, onPreviewSpreadsheet) => {
+                          setOfficeDocDetails({ fileName, fileSize, downloadUrl, onPreviewSpreadsheet });
+                        }}
                         onReact={(msgId, emoji) => handleToggleReaction(msgId, emoji)}
                         onTogglePin={(msgId, currentPin) => handleTogglePin(msgId, currentPin)}
                         onDeleteMessage={(msg) => setDeleteConfirmMessage(msg)}
@@ -6106,6 +6146,16 @@ export default function App() {
                         onCancel={handleCancelUpload}
                         onRetry={handleRetryUpload}
                       />
+                      {uploadItem.fileType === 'file' && getOfficeFileInfo(uploadItem.fileName).isSpreadsheet && (
+                        <button
+                          type="button"
+                          onClick={() => handlePreviewOutgoingSpreadsheet(uploadItem)}
+                          disabled={loadingUploadPreviewId !== null}
+                          className="rounded-lg bg-[#202c33] px-3 py-2 text-xs font-semibold text-emerald-300 hover:bg-[#2a3942] disabled:opacity-50"
+                        >
+                          {loadingUploadPreviewId === uploadItem.id ? 'Loading preview…' : 'Preview spreadsheet'}
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -7272,8 +7322,9 @@ export default function App() {
             onClose={() => setOfficeSpreadsheetData(null)}
             fileName={officeSpreadsheetData.fileName}
             sheets={officeSpreadsheetData.sheets}
-            key={officeSpreadsheetData.downloadUrl}
+            key={officeSpreadsheetData.downloadUrl ?? officeSpreadsheetData.fileName}
             downloadUrl={officeSpreadsheetData.downloadUrl}
+            sourceFile={officeSpreadsheetData.sourceFile}
             showNotification={showNotification}
           />
         )}
@@ -7300,6 +7351,7 @@ export default function App() {
             fileName={officeDocDetails.fileName}
             fileSize={officeDocDetails.fileSize}
             downloadUrl={officeDocDetails.downloadUrl}
+            onOpenSpreadsheet={officeDocDetails.onPreviewSpreadsheet}
             showNotification={showNotification}
           />
         )}
