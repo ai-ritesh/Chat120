@@ -1,4 +1,14 @@
 {
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/cleanup.js": {
+      "maxDuration": 240,
+      "experimentalTriggers": [{ "type": "schedule/v1beta" }]
+    }
+  },
+  "schedules": {
+    "cleanup": { "schedule": "*/15 * * * *", "function": "api/cleanup" }
+  },
   "rewrites": [
     {
       "source": "/(.*)",
