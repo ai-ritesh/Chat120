@@ -31,16 +31,34 @@ export function readNotificationPreference(uid: string): boolean {
   }
 }
 
+export function notificationsSince(uid: string, fallback: number) {
+  try {
+    return Number(localStorage.getItem(notificationPrefKey(uid) + '_since')) || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 function writeNotificationPreference(uid: string, enabled: boolean) {
   try {
     if (enabled) {
+      if (!readNotificationPreference(uid) || !notificationsSince(uid, 0)) {
+        localStorage.setItem(notificationPrefKey(uid) + '_since', String(Date.now()));
+      }
       localStorage.setItem(notificationPrefKey(uid), 'true');
     } else {
       localStorage.removeItem(notificationPrefKey(uid));
+      localStorage.removeItem(notificationPrefKey(uid) + '_since');
     }
   } catch {
     // Ignore storage restrictions.
   }
+}
+
+let backgroundDevice: { authUid: string; uid: string } | undefined;
+
+export function hasBackgroundNotifications(uid: string) {
+  return backgroundDevice?.uid === uid && backgroundDevice.authUid === auth.currentUser?.uid;
 }
 
 export async function setMessageNotifications(uid: string, enabled: boolean, interactive = true): Promise<boolean> {
@@ -48,9 +66,12 @@ export async function setMessageNotifications(uid: string, enabled: boolean, int
   if (!authUid) return false;
   const device = doc(db, 'pushDevices', authUid);
 
+  const vapidKey = (import.meta as any).env.VITE_FIREBASE_VAPID_KEY?.trim();
+  const pushConfigured = vapidKey && (import.meta as any).env.VITE_CHAT120_USE_EMULATORS !== 'true';
   if (!enabled) {
+    if (pushConfigured) await deleteDoc(device);
+    backgroundDevice = undefined;
     writeNotificationPreference(uid, false);
-    await deleteDoc(device).catch(() => {});
     return false;
   }
 
@@ -61,8 +82,11 @@ export async function setMessageNotifications(uid: string, enabled: boolean, int
 
   if (!interactive) {
     if (Notification.permission !== 'granted') return false;
-    if (readNotificationPreference(uid)) return true;
-    return await getDoc(device).then(snap => snap.exists()).catch(() => false);
+    if (!readNotificationPreference(uid)) {
+      if (!pushConfigured) return false;
+      const saved = await getDoc(device).catch(() => undefined);
+      if (saved?.get('uid') !== uid) return false;
+    }
   }
 
   const permission = Notification.permission === 'granted'
@@ -73,18 +97,20 @@ export async function setMessageNotifications(uid: string, enabled: boolean, int
     return false;
   }
 
+  backgroundDevice = undefined;
   writeNotificationPreference(uid, true);
 
   // Register FCM Web Push when VAPID key is configured so closed-tab push also works.
-  const vapidKey = (import.meta as ImportMeta & { env: { VITE_FIREBASE_VAPID_KEY?: string } }).env.VITE_FIREBASE_VAPID_KEY;
-  if (vapidKey && 'serviceWorker' in navigator) {
+  if (pushConfigured && 'serviceWorker' in navigator) {
     try {
       const { getMessaging, getToken, isSupported } = await import('firebase/messaging');
       if (await isSupported()) {
         const swReg = await registerBrowserApp();
         const token = await getToken(getMessaging(app), { vapidKey, serviceWorkerRegistration: swReg });
         if (token && auth.currentUser?.uid === authUid) {
+          if (!readNotificationPreference(uid)) return false;
           await setDoc(device, { uid, token, updatedAt: serverTimestamp() });
+          backgroundDevice = { uid, authUid };
         }
       }
     } catch (error) {

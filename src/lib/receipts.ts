@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { Timestamp } from 'firebase/firestore';
 import { collection, db, doc, limit, onSnapshot, orderBy, query, runTransaction } from './firebase';
-import { showBrowserNotification } from './browserApp';
+import { notificationsSince, readNotificationPreference, showBrowserNotification } from './browserApp';
 
 export type MessageReceipt = 'Sending' | 'Sent' | 'Delivered' | 'Read';
 
@@ -40,6 +40,7 @@ export function receiptStatus(
 export function useChatReceipts({
   uid,
   chatIds,
+  seenThrough,
   activeChatId,
   visibleThrough,
   notificationsEnabled,
@@ -48,6 +49,7 @@ export function useChatReceipts({
 }: {
   uid: string | undefined;
   chatIds: string[];
+  seenThrough: Record<string, number>;
   activeChatId: string | undefined;
   visibleThrough: Timestamp | undefined;
   notificationsEnabled: boolean;
@@ -56,11 +58,13 @@ export function useChatReceipts({
 }) {
   const idsKey = JSON.stringify(chatIds);
   const startedAtRef = useRef(Date.now());
-  const initializedChatsRef = useRef(new Set<string>());
+  const latestTimes = useRef(new Map<string, number>());
   const notifiedIdsRef = useRef(new Set<string>());
   const activeChatRef = useRef(activeChatId);
   const notificationsRef = useRef(notificationsEnabled);
   const blockedRef = useRef(blockedUsers);
+  const seenRef = useRef(seenThrough);
+  seenRef.current = seenThrough;
   const labelsRef = useRef(chatLabels);
 
   activeChatRef.current = activeChatId;
@@ -70,7 +74,7 @@ export function useChatReceipts({
 
   useEffect(() => {
     startedAtRef.current = Date.now();
-    initializedChatsRef.current.clear();
+    latestTimes.current.clear();
     notifiedIdsRef.current.clear();
   }, [uid]);
 
@@ -78,8 +82,8 @@ export function useChatReceipts({
     if (!uid) return;
     const ids: string[] = JSON.parse(idsKey);
     const activeSet = new Set(ids);
-    for (const known of Array.from(initializedChatsRef.current)) {
-      if (!activeSet.has(known)) initializedChatsRef.current.delete(known);
+    for (const known of Array.from(latestTimes.current.keys())) {
+      if (!activeSet.has(known)) latestTimes.current.delete(known);
     }
 
     const listeners = ids.map(id => onSnapshot(
@@ -88,36 +92,37 @@ export function useChatReceipts({
       snapshot => {
         if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
         const latestDoc = snapshot.docs[0];
-        const firstLoadForChat = !initializedChatsRef.current.has(id);
-        initializedChatsRef.current.add(id);
+
 
         if (!latestDoc) return;
         const through = latestDoc.get('createdAt') as Timestamp | undefined;
-        if (through?.toMillis) {
-          void advanceReceipt(id, uid, through, false).catch(() => {});
-        }
+        if (!through?.toMillis || through.toMillis() < (latestTimes.current.get(id) ?? 0)) return;
+        latestTimes.current.set(id, through.toMillis());
+        void advanceReceipt(id, uid, through, false).catch(() => {});
 
         const senderId = latestDoc.get('senderId') as string | undefined;
         const senderName = latestDoc.get('senderName') as string | undefined;
         const deletedForEveryone = Boolean(latestDoc.get('deletedForEveryone'));
-        const createdMs = through?.toMillis ? through.toMillis() : 0;
+        const key = id + '/' + latestDoc.id;
 
-        if (!senderId || senderId === uid || deletedForEveryone) {
-          notifiedIdsRef.current.add(latestDoc.id);
+        if (!senderId || senderId === uid || deletedForEveryone || latestDoc.get('deletedFor')?.includes(uid)) {
+          notifiedIdsRef.current.add(key);
           return;
         }
         if (blockedRef.current?.includes(senderId)) {
-          notifiedIdsRef.current.add(latestDoc.id);
+          notifiedIdsRef.current.add(key);
           return;
         }
 
-        const isFreshMessage = !firstLoadForChat || createdMs >= startedAtRef.current - 3000;
-        if (notifiedIdsRef.current.has(latestDoc.id)) return;
-        notifiedIdsRef.current.add(latestDoc.id);
+        // Use the last confirmed delivery from before this snapshot on Chrome restart.
+        const since = notificationsSince(uid, startedAtRef.current);
+        const isFreshMessage = through.toMillis() >= since && through.toMillis() > (seenRef.current[id] ?? 0);
+        if (notifiedIdsRef.current.has(key)) return;
+        notifiedIdsRef.current.add(key);
 
         if (
           isFreshMessage &&
-          notificationsRef.current &&
+          (notificationsRef.current || readNotificationPreference(uid)) &&
           (document.visibilityState !== 'visible' || !document.hasFocus() || activeChatRef.current !== id)
         ) {
           const chatTitle = labelsRef.current?.[id];
@@ -126,7 +131,7 @@ export function useChatReceipts({
             : (senderName || chatTitle || 'Chat120');
           void showBrowserNotification({
             title,
-            body: 'Sent you a message',
+            body: through.toMillis() < startedAtRef.current ? 'You have unread messages' : 'Sent you a message',
             chatId: id,
             tag: `chat120-${id}`,
           });

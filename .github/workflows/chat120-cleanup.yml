@@ -1,0 +1,39 @@
+name: Chat120 expired sessions
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '3-58/5 * * * *'
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: chat120-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: >-
+      github.repository == 'ai-ritesh/Chat120' &&
+      github.ref == 'refs/heads/main' &&
+      vars.CHAT120_WIF_PROVIDER != '' &&
+      (github.event_name == 'workflow_dispatch' || vars.CHAT120_CLEANUP_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --prefix functions --omit=dev --ignore-scripts --no-audit --no-fund
+      - uses: google-github-actions/auth@v3
+        with:
+          project_id: project-d3d7fc7d-5f32-438f-91e
+          workload_identity_provider: ${{ vars.CHAT120_WIF_PROVIDER }}
+      - name: Check or purge expired profiles
+        run: node functions/run-cleanup.js
+        env:
+          CHAT120_CLEANUP_ENABLED: ${{ vars.CHAT120_CLEANUP_ENABLED }}

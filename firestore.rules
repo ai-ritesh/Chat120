@@ -44,7 +44,8 @@ service cloud.firestore {
 
     match /users/{uid} {
       allow get: if signedSession() || ownsProfile(resource.data);
-      allow list: if signedSession();
+      // Older clients saved a profile without an accountSessions document.
+      allow list: if signedSession() || (request.auth != null && !exists(sessionPath()) && ownsProfile(resource.data));
       allow create: if ownsProfile(request.resource.data) && request.resource.data.uid == uid &&
         getAfter(sessionPath()).data.uid == uid && activeProfile(request.resource.data) &&
         !('retentionLocked' in request.resource.data);

@@ -1,6 +1,8 @@
 # Chat120 scheduled cleanup
 
-The Firebase function checks every minute for Chat120 IDs whose account timer has ended. It deletes direct chats and their attachments, removes the expired member's messages and profile details from shared groups, and clears associated call records. The function keeps the profile until cleanup succeeds so the next run can retry an interruption. Sessions with account auto-delete disabled have no deadline for this job.
+The Firebase function checks every minute for Chat120 IDs whose account timer has ended. For accepted direct chats with a permanent member, it archives that member’s own messages and attachments and deletes the expired sender’s content. It deletes other expired direct chats, removes the expired member's messages and profile details from shared groups, and clears associated call records. The function keeps the profile until cleanup succeeds so the next run can retry an interruption. Sessions with account auto-delete disabled have no deadline for this job.
+
+Message alerts work with Chat120 open after the user grants permission. For closed-tab push, configure VITE_FIREBASE_VAPID_KEY with the Firebase web push public key before building the frontend and deploy notifyChat120Message.
 
 Deploy from the repository root with the Firebase CLI signed in to the Chat120 Firebase project. The project must have the Blaze plan and Cloud Scheduler enabled. The function and Firestore rules must target the same Firestore database as the frontend. If the frontend overrides `VITE_FIREBASE_DATABASE_ID`, set `CHAT120_DATABASE_ID` for the function and update the database in `firebase.json` to match.
 
@@ -9,3 +11,32 @@ firebase deploy --project project-d3d7fc7d-5f32-438f-91e --only functions:chat12
 ```
 
 Deploy the frontend after the function and rules. To verify the live setup, create a disposable session using the five-minute setting, send an attachment, close the browser, and check that its profile and attachment records disappear after the deadline and the next successful run.
+
+## Closed-app message alerts
+
+Run these checks from the repository root. They do not send notifications or deploy anything.
+
+```powershell
+node tests/notifications.mjs
+node tests/push-config.mjs
+```
+
+The second check reads production settings locally and checks the public key format. It cannot confirm project permissions, live settings, or browser delivery.
+
+1. Verify access to Firebase project `project-d3d7fc7d-5f32-438f-91e` and its named database. Check the existing web push certificate under [Cloud Messaging](https://console.firebase.google.com/project/project-d3d7fc7d-5f32-438f-91e/settings/cloudmessaging). Reuse it if available. Get approval before generating a missing key pair. Never rotate an existing key during setup.
+2. Verify the FCM registration and messaging APIs, function billing, and the function identity’s access to the named database and messaging service. Keep private credentials out of the app.
+3. With approval, set only the public key as `VITE_FIREBASE_VAPID_KEY` in the Production environment for Vercel project `ai-ritesh/chat120`. Keep the emulator flag off. For a local build, use an ignored `.env.production.local` file.
+4. Review live rules and confirm that the app version supports account sessions before deploying any rules. The notification sender is `notifyChat120Message` in codebase `chat120-retention`. The full cleanup command above would also deploy the deletion schedule. Scope notification work to the sender and necessary compatible rules. Get approval before deploying or pushing to GitHub, which may trigger a Vercel build.
+5. After the approved frontend build, verify that /sw.js serves JavaScript over HTTPS. In Profile → Data, enable alerts and grant browser permission. Confirm the browser reports that it registered. Close every Chat120 tab and app window. From a second consenting test account, send one message. Confirm one alert appears, opens the right conversation, and hides the message contents. Repeat with alerts off and verify no alert appears. Fully quitting or force-stopping a browser may prevent delivery.
+
+## Optional scheduled cleanup without Cloud Functions
+
+The local workflow at `.github/workflows/chat120-cleanup.yml` is inactive by default. Use only one scheduler. A manual run checks for expired records without modifying them. Never enable cleanup while the old permissive rules are active. Review existing expiration dates before activating it because the first scheduled run can permanently delete previously expired records.
+
+1. Before publishing, check the repository's Actions allowance and Firestore quotas. A five-minute schedule requests 288 jobs per day. Jobs can be delayed or skipped. This cannot guarantee erasure exactly at the two-hour deadline.
+2. With separate approval, configure Google Workload Identity Federation for GitHub Actions. Restrict trust to the repository and owner numeric IDs, the cleanup workflow on refs/heads/main, and the schedule and workflow_dispatch events. Scope Firestore read, list, update and delete permissions to the Chat120 database. Do not use a downloaded private key. Set the GitHub Actions variable CHAT120_WIF_PROVIDER to the full provider resource name.
+3. After approval to upload the workflow, keep CHAT120_CLEANUP_ENABLED unset. Run the manual check first. Confirm the intended database, test on disposable data, and coordinate the new rules and compatible frontend before enabling deletion.
+4. Only after explicit authorization to delete expired data, set CHAT120_CLEANUP_ENABLED to true. Verify a scheduled run removes a disposable expired profile and file chunks and preserves permanent records. Monitor failures and missed schedules. Unset the variable to stop future runs.
+5. This cleanup covers Firestore records. It does not remove anonymous Firebase Authentication accounts, device downloads, or backups.
+
+For a local dry run, set FIRESTORE_EMULATOR_HOST to a loopback emulator and run node functions/run-cleanup.js. The --test-purge argument deletes expired test data only in the local demo-chat120-security project.

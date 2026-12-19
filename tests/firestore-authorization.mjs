@@ -130,10 +130,19 @@ try {
     type: 'dm', participants: [sender.uid, publicUser.uid], requestSenderId: sender.uid,
     requestReceiverId: publicUser.uid, requestStatus: 'accepted', acceptedAt: serverTimestamp(), approvalVersion: 1,
   };
-  const publicChatId = `public-${suffix}`;
+  const publicChatId = 'dm_' + [sender.uid, publicUser.uid].sort().join('_');
   await deny(setDoc(chat(sender, publicChatId), immediate));
   await updateDoc(doc(publicUser.db, 'users', publicUser.uid), { isPublic: true, expiresAt: null });
   await setDoc(chat(sender, publicChatId), immediate);
+  await updateDoc(chat(publicUser, publicChatId), { [`clearedAt.${publicUser.uid}`]: serverTimestamp() });
+  const attachment = (actor, id) => doc(chat(actor, publicChatId), 'messages', id);
+  for (const actor of [sender, publicUser]) {
+    const ref = attachment(actor, actor.uid);
+    await setDoc(ref, { chatId: publicChatId, senderId: actor.uid, isChunked: true, type: 'file' });
+    await setDoc(doc(ref, 'chunks', '0'), { index: 0, data: 'YWJj' });
+    await updateDoc(ref, { createdAt: serverTimestamp() });
+  }
+  assert.equal((await getDoc(doc(attachment(sender, publicUser.uid), 'chunks', '0'))).get('data'), 'YWJj');
   await setDoc(message(publicUser, publicChatId), { chatId: publicChatId, senderId: publicUser.uid, createdAt: serverTimestamp() });
   await deny(deleteDoc(message(publicUser, publicChatId)));
   const deviceRef = doc(publicUser.db, 'pushDevices', publicUser.authUid);
@@ -144,10 +153,30 @@ try {
   await deny(getDoc(chat(sender, dmId)));
   const admin = new Firestore({ projectId, databaseId });
   try {
+    const legacy = client('legacy');
+    await admin.collection('users').doc(legacy.uid).set({ uid: legacy.uid, authUid: legacy.authUid, expiresAt: null });
+    const profiles = collection(legacy.db, 'users');
+    await deny(getDocs(profiles));
+    await deny(getDocs(query(profiles, where('authUid', '==', publicUser.authUid))));
+    const owned = await getDocs(query(profiles, where('authUid', '==', legacy.authUid)));
+    assert.deepEqual(owned.docs.map(entry => entry.id), [legacy.uid]);
+    await setDoc(doc(legacy.db, 'accountSessions', legacy.authUid), { uid: legacy.uid });
+    assert((await getDoc(doc(legacy.db, 'users', legacy.uid))).exists());
     const cleanup = await purgeExpiredSessions(admin, { FieldPath, FieldValue, logger: console });
     assert.equal(cleanup.failed, 0);
     assert.equal((await getDoc(chat(publicUser, publicChatId))).get('archived'), true);
     assert((await getDoc(message(publicUser, publicChatId))).exists());
+    const archive = await getDoc(chat(publicUser, publicChatId));
+    assert.deepEqual(archive.get('participants'), [publicUser.uid]);
+    assert(archive.get('clearedAt')[publicUser.uid]);
+    assert.equal((await getDoc(doc(attachment(publicUser, publicUser.uid), 'chunks', '0'))).get('data'), 'YWJj');
+    assert.equal((await getDoc(attachment(publicUser, sender.uid))).exists(), false);
+    const expiredChunk = doc(attachment(publicUser, sender.uid), 'chunks', '0');
+    assert.equal((await admin.doc(expiredChunk.path).get()).exists, false);
+    await deny(setDoc(attachment(publicUser, 'new'), {
+      senderId: publicUser.uid, chatId: publicChatId, createdAt: serverTimestamp(),
+    }));
+    assert.equal((await purgeExpiredSessions(admin, { FieldPath, FieldValue, logger: console })).deleted, 0);
     assert((await getDoc(doc(publicUser.db, 'users', publicUser.uid))).exists());
     assert.equal((await admin.collection('users').doc(sender.uid).get()).exists, false);
   } finally {

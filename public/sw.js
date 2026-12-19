@@ -5,13 +5,18 @@ self.addEventListener('push', event => {
   let data;
   try { data = event.data?.json().data; } catch { return; }
   if (data?.kind !== 'chat120-message' || typeof data.chatId !== 'string') return;
-  event.waitUntil(self.registration.showNotification('Chat120', {
-    body: 'You have a new message.',
-    icon: '/icon-192.png',
-    badge: '/icon-192.png',
-    tag: 'chat120-' + data.chatId,
-    data: { chatId: data.chatId },
-  }));
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    // A focused app handles notifications itself, including suppressing the open chat.
+    if (windows.some(client => client.focused)) return;
+    await self.registration.showNotification('Chat120', {
+      body: 'You have a new message.',
+      icon: '/icon-192.png',
+      badge: '/icon-192.png',
+      tag: 'chat120-' + data.chatId,
+      data: { chatId: data.chatId },
+    });
+  })());
 });
 
 self.addEventListener('notificationclick', event => {

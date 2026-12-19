@@ -1,8 +1,8 @@
 const PAGE_SIZE = 25;
 const RUN_BUDGET_MS = 8 * 60 * 1000;
 
-export async function purgeExpiredSessions(db, { FieldPath, FieldValue, logger }, now = Date.now()) {
-  const stopStartingWorkAt = Date.now() + RUN_BUDGET_MS;
+export async function purgeExpiredSessions(db, { FieldPath, FieldValue, logger, budgetMs = RUN_BUDGET_MS }, now = Date.now()) {
+  const stopStartingWorkAt = Date.now() + budgetMs;
   const expiredProfiles = db.collection('users')
     .where('expiresAt', '>', 0)
     .where('expiresAt', '<=', now)
@@ -124,7 +124,7 @@ async function purgeChat(db, chatRef, uid, FieldPath, FieldValue) {
   if (disposition === 'archive') {
     await chatRef.update({
       participants: FieldValue.arrayRemove(uid), archived: true, retentionLocked: FieldValue.delete(),
-      name: 'Archived chat', participantsDetails: FieldValue.delete(), clearedAt: FieldValue.delete(),
+      name: 'Archived chat', participantsDetails: FieldValue.delete(), [`clearedAt.${uid}`]: FieldValue.delete(),
       requestSenderId: FieldValue.delete(), requestReceiverId: FieldValue.delete(), blockedBy: FieldValue.delete(),
       deliveredThrough: FieldValue.delete(), readThrough: FieldValue.delete(), lastMessage: FieldValue.delete(),
     });
