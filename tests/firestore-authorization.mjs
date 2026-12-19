@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { deleteApp, initializeApp } from 'firebase/app';
 import {
   arrayUnion, collection, connectFirestoreEmulator, deleteDoc, doc, getDoc, getDocs,
-  getFirestore, query, serverTimestamp, setDoc, terminate, updateDoc, where, writeBatch,
+  getFirestore, query, runTransaction, serverTimestamp, setDoc, terminate, updateDoc, where, writeBatch,
 } from 'firebase/firestore';
 import { purgeExpiredSessions } from '../functions/retention.js';
 
@@ -30,10 +30,18 @@ function client(name, authenticated = true) {
 }
 
 async function createProfile({ uid, authUid, db }) {
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'accountSessions', authUid), { uid });
-  batch.set(doc(db, 'users', uid), { uid, authUid, expiresAt: Date.now() + 120000 });
-  await batch.commit();
+  const sessionRef = doc(db, 'accountSessions', authUid);
+  return runTransaction(db, async transaction => {
+    const existing = await transaction.get(sessionRef);
+    if (existing.exists()) {
+      const profile = await transaction.get(doc(db, 'users', existing.get('uid')));
+      assert.equal(profile.get('authUid'), authUid);
+      return profile.id;
+    }
+    transaction.set(sessionRef, { uid });
+    transaction.set(doc(db, 'users', uid), { uid, authUid, expiresAt: Date.now() + 120000 });
+    return uid;
+  });
 }
 
 const deny = promise => assert.rejects(promise, error => error.code === 'permission-denied');
@@ -49,6 +57,7 @@ try {
   const publicUser = client('public');
   const visitor = client('visitor', false);
   await Promise.all([sender, receiver, outsider, publicUser].map(createProfile));
+  assert.equal(await createProfile({ ...sender, uid: 'unused-' + suffix }), sender.uid);
 
   await deny(getDocs(collection(visitor.db, 'users')));
   await deny(updateDoc(doc(outsider.db, 'users', sender.uid), { expiresAt: 1 }));

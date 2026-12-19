@@ -118,6 +118,7 @@ import {
 import { MAX_SPREADSHEET_PREVIEW_BYTES, readSpreadsheetPreview, type SpreadsheetSheetPreview } from './lib/spreadsheetPreview';
 import { Timestamp } from 'firebase/firestore';
 import { setMessageNotifications } from './lib/browserApp';
+import { cacheSessionProfile, readCachedSessionId, sessionErrorMessage } from './lib/sessionStorage';
 import { receiptStatus, useChatReceipts } from './lib/receipts';
 import { CheckCheck } from 'lucide-react';
 
@@ -456,14 +457,15 @@ const formatDatePill = (timestamp: any): string => {
 
 // --- Components ---
 
-const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall?: () => void }> = ({ onJoin, onInstall }) => {
+const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall?: () => void; restoreError?: string }> = ({ onJoin, onInstall, restoreError }) => {
   const [name, setName] = useState('');
   const [selectedAnimal, setSelectedAnimal] = useState('fox');
   const [autoDeleteOption, setAutoDeleteOption] = useState<string>('2h');
   const [publicProfile, setPublicProfile] = useState(false);
   const [assignedUid] = useState(() => generateShortUserId());
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(restoreError ?? '');
+  const joining = useRef(false);
 
   const currentAvatarSvgUri = useMemo(() => {
     return createAnimalSvgDataUri(getAnimalById(selectedAnimal));
@@ -471,6 +473,7 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall
 
   const handleJoin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (joining.current) return;
     const trimmed = name.trim();
     if (!trimmed) {
       setError('Please enter your name to start chatting');
@@ -482,9 +485,11 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall
     }
     setError('');
     setLoading(true);
+    joining.current = true;
 
     try {
-      const { user: firebaseUser } = await signInAnonymously(auth);
+      await auth.authStateReady();
+      const firebaseUser = auth.currentUser ?? (await signInAnonymously(auth)).user;
 
       const uid = assignedUid;
       const now = Date.now();
@@ -507,35 +512,35 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall
         isTemporary: durationMs !== null
       };
 
-      // Save to Firestore
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'accountSessions', firebaseUser.uid), { uid });
-      batch.set(doc(db, 'users', uid), {
-        uid: profile.uid,
-        authUid: firebaseUser.uid,
-        isPublic: profile.isPublic,
-        displayName: profile.displayName,
-        username: profile.username,
-        photoURL: profile.photoURL,
-        avatarAnimal: selectedAnimal,
-        createdAt: serverTimestamp(),
-        createdAtMs: now,
-        expiresAt: expiresAt,
-        autoDeleteDuration: durationMs,
-        isTemporary: durationMs !== null,
-        lastActiveAt: serverTimestamp()
+      const sessionRef = doc(db, 'accountSessions', firebaseUser.uid);
+      const cachedId = readCachedSessionId(firebaseUser.uid);
+      const joinedProfile = await runTransaction(db, async transaction => {
+        const existing = await transaction.get(sessionRef);
+        const existingId = existing.get('uid') ?? cachedId;
+        if (typeof existingId === 'string' && existingId && !existingId.includes('/')) {
+          const result = await transaction.get(doc(db, 'users', existingId));
+          const remote = result.data() as UserProfile | undefined;
+          if (remote?.authUid === firebaseUser.uid && (!remote.expiresAt || remote.expiresAt > Date.now())) {
+            if (!existing.exists()) transaction.set(sessionRef, { uid: existingId });
+            return remote;
+          }
+        }
+        transaction.set(sessionRef, { uid });
+        transaction.set(doc(db, 'users', uid), {
+          ...profile,
+          createdAt: serverTimestamp(),
+          lastActiveAt: serverTimestamp(),
+        });
+        return profile;
       });
 
-      await batch.commit();
-
-      // Save session to localStorage
-      localStorage.setItem('chat120_user_session', JSON.stringify(profile));
-      localStorage.setItem('chatwave_user_session', JSON.stringify(profile));
-      onJoin(profile);
-    } catch (err: any) {
+      cacheSessionProfile(joinedProfile);
+      onJoin(joinedProfile);
+    } catch (err) {
       console.error('Failed to create user session', err);
-      setError('Unable to join chat. Please check connection and try again.');
+      setError(sessionErrorMessage(err));
     } finally {
+      joining.current = false;
       setLoading(false);
     }
   };
@@ -3043,6 +3048,7 @@ const GroupInfoModal = ({
 export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [restoreError, setRestoreError] = useState('');
   const [installPrompt, setInstallPrompt] = useState<InstallPrompt | null>(null);
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
   const notificationChatId = useRef(new URLSearchParams(window.location.search).get('chat'));
@@ -3251,31 +3257,22 @@ export default function App() {
     let mounted = true;
     const restoreSession = async () => {
       try {
-        const stored = localStorage.getItem('chat120_user_session') || localStorage.getItem('chatwave_user_session');
-        if (!stored) return;
-        const parsed = JSON.parse(stored) as UserProfile;
         await auth.authStateReady();
         const authUser = auth.currentUser;
-        if (!authUser) {
-          wipeAllLocalCredentials();
-          return;
-        }
-        const profile = await getDocFromServer(doc(db, 'users', parsed.uid));
+        if (!authUser) return;
+        const sessionRef = doc(db, 'accountSessions', authUser.uid);
+        const session = await getDocFromServer(sessionRef);
+        const uid = session.get('uid') ?? readCachedSessionId(authUser.uid);
+        if (typeof uid !== 'string' || !uid || uid.includes('/')) return;
+        const profile = await getDocFromServer(doc(db, 'users', uid));
         const remote = profile.data() as UserProfile | undefined;
-        if (!remote || remote.authUid !== authUser.uid || (remote.expiresAt && remote.expiresAt <= Date.now())) {
-          await signOut(auth);
-          wipeAllLocalCredentials();
-          return;
-        }
-        await setDoc(doc(db, 'accountSessions', authUser.uid), { uid: parsed.uid });
+        if (!remote || remote.authUid !== authUser.uid || (remote.expiresAt && remote.expiresAt <= Date.now())) return;
+        if (!session.exists()) await setDoc(sessionRef, { uid });
         const restored = { ...remote, photoURL: getAvatarUrl(remote.uid, remote.photoURL) };
+        cacheSessionProfile(restored);
         if (mounted) setUser(restored);
       } catch (error) {
-        if ((error as { code?: string }).code === 'permission-denied') {
-          await signOut(auth).catch(() => {});
-          wipeAllLocalCredentials();
-        }
-        if (mounted) showNotification('Could not restore the session. Reopen Chat120 to retry.');
+        if (mounted) setRestoreError(sessionErrorMessage(error));
       } finally {
         if (mounted) setAuthLoading(false);
       }
@@ -5432,7 +5429,7 @@ export default function App() {
   }
 
   if (!user) {
-    return <NameEntryScreen onJoin={(newUser) => setUser(newUser)} onInstall={installApp} />;
+    return <NameEntryScreen onJoin={(newUser) => setUser(newUser)} onInstall={installApp} restoreError={restoreError} />;
   }
 
   return (

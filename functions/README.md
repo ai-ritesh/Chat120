@@ -12,6 +12,12 @@ Deploy the frontend after the function and rules. To verify the live setup, crea
 
 The membership rules require Firebase Anonymous sign-in. Deploy the function, rules, and updated frontend in the same release. Existing IDs linked to Firebase Auth are restored by the updated frontend. IDs without a link require a new session. Group owners can replace a six-digit invite by copying the group's invite link or opening its invite QR code.
 
+If the frontend has already updated and Firebase blocks profile creation, verify that Anonymous sign-in is enabled in Firebase Authentication and deploy the rules to the configured Firestore database. This command deploys only the rules for sign-up and chat access.
+
+```powershell
+firebase deploy --project project-d3d7fc7d-5f32-438f-91e --only firestore:rules
+```
+
 Run the authorization tests against the local Firestore emulator before deploying the rules.
 
 ```powershell
