@@ -370,3 +370,91 @@ export const MessageUploadingMedia: React.FC<{
     </div>
   );
 };
+
+/**
+ * Composer Multi-Media Upload Tray:
+ * Rendered above the bottom input bar when 1 or more media items are uploading.
+ * Features independent progress rings, individual cancel buttons, and file thumbnails.
+ */
+export const ComposerUploadTray: React.FC<{
+  uploads: MediaUploadItem[];
+  onCancel: (id: string) => void;
+  onRetry: (id: string) => void;
+}> = ({ uploads, onCancel, onRetry }) => {
+  if (uploads.length === 0) return null;
+
+  return (
+    <div className="bg-[#182229]/95 border-b border-[#2e3b43]/60 px-3 py-2.5 backdrop-blur-md">
+      <div className="flex items-center justify-between mb-1.5 px-0.5">
+        <span className="text-[11px] font-semibold text-[#00a884] uppercase tracking-wider flex items-center gap-1.5">
+          <span className="w-2 h-2 rounded-full bg-[#00a884] animate-pulse" />
+          <span>Uploading {uploads.length} item{uploads.length > 1 ? 's' : ''}</span>
+        </span>
+        <span className="text-[11px] text-[#8696a0]">
+          Tap <span className="text-white font-bold">X</span> to cancel
+        </span>
+      </div>
+
+      <div className="flex items-center gap-2.5 overflow-x-auto pb-1 no-scrollbar">
+        {uploads.map((item) => (
+          <div
+            key={item.id}
+            className="relative shrink-0 w-20 h-20 rounded-xl overflow-hidden bg-[#202c33] border border-[#3b4a54] group shadow-md"
+          >
+            {/* Thumbnail Preview */}
+            {item.fileType === 'image' && item.previewUrl ? (
+              <img
+                src={item.previewUrl}
+                alt={item.fileName}
+                className="w-full h-full object-cover filter brightness-85"
+              />
+            ) : item.fileType === 'video' && item.previewUrl ? (
+              <div className="w-full h-full relative">
+                <img
+                  src={item.previewUrl}
+                  alt={item.fileName}
+                  className="w-full h-full object-cover filter brightness-75"
+                />
+                <Film className="absolute bottom-1 left-1 w-3.5 h-3.5 text-white/90 drop-shadow" />
+              </div>
+            ) : (
+              (() => {
+                const info = getOfficeFileInfo(item.fileName);
+                return (
+                  <div className="w-full h-full flex flex-col items-center justify-center p-1 text-center bg-[#2a3942]/80">
+                    <OfficeIcon category={info.category} size={24} />
+                    <span className="text-[9px] text-[#e9edef] font-medium truncate w-full px-1 mt-0.5">{item.fileName}</span>
+                  </div>
+                );
+              })()
+            )}
+
+            {/* Translucent Backdrop & Circular Progress Overlay */}
+            <div className="absolute inset-0 bg-black/45 backdrop-blur-[1px] flex items-center justify-center">
+              <WhatsAppProgressRing
+                progress={item.progress}
+                size={38}
+                strokeWidth={3}
+                status={item.status}
+                onCancel={() => onCancel(item.id)}
+                onRetry={() => onRetry(item.id)}
+              />
+            </div>
+
+            {/* Bottom percentage mini-pill */}
+            {item.status === 'uploading' && (
+              <div className="absolute bottom-0 inset-x-0 bg-black/75 py-0.5 text-center text-[9px] font-mono font-bold text-emerald-400">
+                {Math.round(item.progress)}%
+              </div>
+            )}
+            {item.status === 'failed' && (
+              <div className="absolute bottom-0 inset-x-0 bg-red-900/90 py-0.5 text-center text-[8px] font-bold text-red-200">
+                Retry
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};

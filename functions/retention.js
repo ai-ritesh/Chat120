@@ -61,19 +61,7 @@ async function purgeProfile(db, profileRef, FieldPath, FieldValue) {
   }
 
   // Keep the profile, including its expiry, until the other work has succeeded.
-  await db.runTransaction(async transaction => {
-    const profile = await transaction.get(profileRef);
-    const authUid = profile.get('authUid');
-    if (typeof authUid === 'string' && authUid) {
-      const sessionRef = db.collection('accountSessions').doc(authUid);
-      const deviceRef = db.collection('pushDevices').doc(authUid);
-      const session = await transaction.get(sessionRef);
-      const device = await transaction.get(deviceRef);
-      if (session.get('uid') === uid) transaction.delete(sessionRef);
-      if (device.get('uid') === uid) transaction.delete(deviceRef);
-    }
-    transaction.delete(profileRef);
-  });
+  await profileRef.delete();
 }
 
 async function purgeChat(db, chatRef, uid, FieldPath, FieldValue) {
@@ -82,17 +70,6 @@ async function purgeChat(db, chatRef, uid, FieldPath, FieldValue) {
     const participants = chat.get('participants');
     if (!Array.isArray(participants) || !participants.includes(uid)) return null;
 
-    if (chat.get('type') === 'dm' && participants.length === 2) {
-      const other = participants.find(participant => participant !== uid);
-      if (other) {
-        const profile = await transaction.get(db.collection('users').doc(other));
-        const expiresAt = profile.get('expiresAt');
-        if (profile.exists && (expiresAt === null || expiresAt === 0) && chat.get('requestStatus') === 'accepted') {
-          transaction.update(chatRef, { retentionLocked: true });
-          return 'archive';
-        }
-      }
-    }
     if (chat.get('type') === 'dm' || participants.every(participant => participant === uid)) {
       transaction.update(chatRef, { retentionLocked: true });
       return 'delete';
@@ -119,16 +96,6 @@ async function purgeChat(db, chatRef, uid, FieldPath, FieldValue) {
       await db.recursiveDelete(message.ref.collection('chunks'));
       await message.ref.delete();
     }
-  }
-
-  if (disposition === 'archive') {
-    await chatRef.update({
-      participants: FieldValue.arrayRemove(uid), archived: true, retentionLocked: FieldValue.delete(),
-      name: 'Archived chat', participantsDetails: FieldValue.delete(), clearedAt: FieldValue.delete(),
-      requestSenderId: FieldValue.delete(), requestReceiverId: FieldValue.delete(), blockedBy: FieldValue.delete(),
-      deliveredThrough: FieldValue.delete(), readThrough: FieldValue.delete(), lastMessage: FieldValue.delete(),
-    });
-    return;
   }
 
   await db.runTransaction(async transaction => {

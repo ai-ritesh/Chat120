@@ -1,308 +1,121 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    function profilePath(uid) {
-      return /databases/$(database)/documents/users/$(uid);
-    }
-
-    function sessionPath() {
-      return /databases/$(database)/documents/accountSessions/$(request.auth.uid);
-    }
-
-    function currentUid() {
-      return get(sessionPath()).data.uid;
+    function unlocked(data) {
+      return !data.get('retentionLocked', false);
     }
 
     function activeProfile(data) {
       let expiresAt = data.get('expiresAt', null);
-      return !data.get('retentionLocked', false) &&
-        (expiresAt == null || expiresAt == 0 || (expiresAt is number && expiresAt > request.time.toMillis()));
+      return unlocked(data) && (expiresAt == null || expiresAt == 0 || expiresAt > request.time.toMillis());
     }
 
-    function signedSession() {
-      return request.auth != null && exists(sessionPath()) && validCurrentProfile();
+    function activeSession(userId) {
+      let profile = /databases/$(database)/documents/users/$(userId);
+      return exists(profile) && activeProfile(get(profile).data);
     }
 
-    function validCurrentProfile() {
-      let profile = get(profilePath(currentUid())).data;
-      return activeProfile(profile) && profile.get('authUid', null) == request.auth.uid;
-    }
-
-    function ownsProfile(data) {
-      return request.auth != null && data.get('authUid', null) == request.auth.uid;
-    }
-
-    match /accountSessions/{authUid} {
-      allow get: if request.auth != null && request.auth.uid == authUid;
-      allow create, update: if request.auth != null && request.auth.uid == authUid &&
-        request.resource.data.keys().hasOnly(['uid']) && request.resource.data.uid is string &&
-        ownsProfile(getAfter(profilePath(request.resource.data.uid)).data) &&
-        activeProfile(getAfter(profilePath(request.resource.data.uid)).data) &&
-        (resource == null || resource.data.uid == request.resource.data.uid ||
-          !exists(profilePath(resource.data.uid)) || !activeProfile(get(profilePath(resource.data.uid)).data));
-    }
-
-    match /users/{uid} {
-      allow get: if signedSession() || ownsProfile(resource.data);
-      allow list: if signedSession();
-      allow create: if ownsProfile(request.resource.data) && request.resource.data.uid == uid &&
-        getAfter(sessionPath()).data.uid == uid && activeProfile(request.resource.data) &&
-        !('retentionLocked' in request.resource.data);
-      allow update: if signedSession() && currentUid() == uid && ownsProfile(resource.data) &&
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['uid', 'authUid', 'createdAt', 'createdAtMs', 'retentionLocked']);
+    function ownsProfile(userId) {
+      return request.auth != null &&
+        get(/databases/$(database)/documents/users/$(userId)).data.get('authUid', null) == request.auth.uid;
     }
 
     function approvedChat(data) {
-      return data.type == 'group' || (data.type == 'dm' && (data.participants.size() == 1 ||
-        (data.get('requestStatus', '') == 'accepted' && data.get('acceptedAt', null) is timestamp)));
+      return data.type != 'dm' || data.participants.size() == 1 ||
+        (data.get('requestStatus', '') == 'accepted' && data.get('acceptedAt', null) is timestamp);
     }
 
-    function publicProfile(uid) {
-      return get(profilePath(uid)).data.get('isPublic', false) == true;
+    function canSendRequest(sender, receiver) {
+      let senderProfile = get(/databases/$(database)/documents/users/$(sender)).data;
+      let receiverProfile = get(/databases/$(database)/documents/users/$(receiver)).data;
+      return request.auth != null && senderProfile.get('authUid', null) == request.auth.uid &&
+        receiverProfile.get('authUid', null) is string && receiverProfile.authUid != request.auth.uid &&
+        !(receiver in senderProfile.get('blockedUsers', [])) && !(sender in receiverProfile.get('blockedUsers', []));
     }
 
-    function isMember(data) {
-      return signedSession() && currentUid() in data.participants;
+    function validDirectChat(data) {
+      let participants = data.participants;
+      return participants.size() == 1 || (participants.size() == 2 &&
+        data.get('approvalVersion', 0) == 1 &&
+        data.get('requestStatus', '') == 'pending' && !('acceptedAt' in data) &&
+        data.requestSenderId == participants[0] && data.requestReceiverId == participants[1] &&
+        participants[0] != participants[1] && canSendRequest(participants[0], participants[1]));
     }
 
-    function dmContactAllowed(data) {
-      let first = get(profilePath(data.participants[0])).data;
-      let second = get(profilePath(data.participants[1])).data;
-      return activeProfile(first) && activeProfile(second) &&
-        !(data.participants[1] in first.get('blockedUsers', [])) &&
-        !(data.participants[0] in second.get('blockedUsers', []));
-    }
-
-    function canSend(data) {
-      return isMember(data) && approvedChat(data) && !data.get('retentionLocked', false) && !data.get('archived', false) &&
-        (data.type == 'group' || data.participants.size() == 1 || dmContactAllowed(data));
-    }
-
-    function createChat(data, chatId) {
-      let uid = currentUid();
-      return signedSession() && data.participants is list &&
-        !data.keys().hasAny(['retentionLocked', 'archived', 'deliveredThrough', 'readThrough']) && (
-        (data.type == 'group' && data.createdBy == uid && uid in data.participants &&
-          data.participants.size() <= 50 && validGroupCode(data.groupCode, chatId)) ||
-        (data.type == 'dm' && data.participants[0] == uid && (
-          data.participants.size() == 1 ||
-          (data.participants.size() == 2 && data.participants[1] != uid && data.approvalVersion == 1 &&
-            ((data.requestStatus == 'pending' && !('acceptedAt' in data)) ||
-              (data.requestStatus == 'accepted' && data.acceptedAt == request.time && publicProfile(data.participants[1]))) &&
-            data.requestSenderId == uid &&
-            data.requestReceiverId == data.participants[1] &&
-            get(profilePath(data.requestReceiverId)).data.get('authUid', null) is string && dmContactAllowed(data))
-        ))
-      );
-    }
-
-    function validGroupCode(code, chatId) {
-      return chatId.matches('[A-Za-z0-9]{20}') && code is string &&
-        code.matches(chatId + '[.][a-f0-9]{32}');
-    }
-
-    function changesOnlyMe(before, after, uid) {
-      let oldValues = before.toSet();
-      let newValues = after.toSet();
-      return newValues.difference(oldValues).hasOnly([uid]) &&
-        oldValues.difference(newValues).hasOnly([uid]) &&
-        before.size() == oldValues.size() && after.size() == newValues.size();
-    }
-
-    function joinGroup(before, after, changed, chatId, uid) {
-      return before.type == 'group' &&
-        changed.hasAll(['participants', 'lastJoinAt']) &&
-        changed.hasOnly(['participants', 'lastJoinCode', 'lastJoinAt']) &&
-        uid in after.participants && changesOnlyMe(before.participants, after.participants, uid) &&
-        after.participants.size() <= 50 && validGroupCode(before.groupCode, chatId) &&
-        after.lastJoinCode == before.groupCode && after.lastJoinAt == request.time;
-    }
-
-    function editGroup(before, after, changed, chatId, uid) {
-      return before.type == 'group' && (
-        (before.createdBy == uid && uid in after.participants && after.participants.size() <= 50 &&
-          before.participants.toSet().difference(after.participants.toSet()).size() == 0 &&
-          changed.hasOnly(['participants', 'participantsDetails', 'groupCode', 'lastMessage', 'lastMessageAt']) &&
-          (!changed.hasAny(['groupCode']) || validGroupCode(after.groupCode, chatId))) ||
-        (changed.hasOnly(['participants', 'createdBy']) && before.participants.size() > 1 &&
-          !(uid in after.participants) && changesOnlyMe(before.participants, after.participants, uid) &&
-          (before.createdBy == uid ? after.createdBy in after.participants : after.createdBy == before.createdBy))
-      );
-    }
-
-    function editChat(before, after, chatId) {
+    function validChatUpdate(before, after) {
       let changed = after.diff(before).affectedKeys();
-      let uid = currentUid();
-      return signedSession() && !before.get('retentionLocked', false) && (
-        !(uid in before.participants)
-        ? joinGroup(before, after, changed, chatId, uid)
-        : (
-          (changed.hasOnly(['clearedAt']) &&
-            after.get('clearedAt', {}).diff(before.get('clearedAt', {})).affectedKeys().hasOnly([uid])) ||
-          (before.type == 'dm' && changed.hasOnly(['blockedBy']) &&
-            changesOnlyMe(before.get('blockedBy', []), after.get('blockedBy', []), uid)) ||
-          (changed.hasOnly(['lastMessage', 'lastMessageAt']) && canSend(before)) ||
-          (approvedChat(before) && changed.hasOnly(['deliveredThrough', 'readThrough']) && validReceipts(before, after, uid)) ||
-          (changed.hasOnly(['disappearingDuration']) && approvedChat(before) &&
-            (before.type == 'dm' || before.createdBy == uid)) ||
-          editGroup(before, after, changed, chatId, uid) ||
-          (before.type == 'dm' && before.get('approvalVersion', 0) == 1 &&
-            before.get('requestStatus', '') == 'pending' &&
-            (before.requestReceiverId == uid || (before.requestSenderId == uid && publicProfile(before.requestReceiverId))) &&
-            dmContactAllowed(before) && after.requestStatus == 'accepted' && after.acceptedAt == request.time &&
-            changed.hasOnly(['requestStatus', 'acceptedAt', 'lastMessage', 'lastMessageAt']))
-        )
-      );
+      return !changed.hasAny(['type', 'retentionLocked']) && (before.type != 'dm' || (
+        !changed.hasAny(['participants', 'requestSenderId', 'requestReceiverId', 'approvalVersion']) &&
+        ((!changed.hasAny(['requestStatus', 'acceptedAt']) && approvedChat(before)) ||
+         (!approvedChat(before) && before.get('approvalVersion', 0) == 1 &&
+          before.get('requestStatus', '') == 'pending' && canSendRequest(before.requestReceiverId, before.requestSenderId) &&
+          after.requestStatus == 'accepted' && after.acceptedAt == request.time &&
+          changed.hasOnly(['requestStatus', 'acceptedAt', 'lastMessage', 'lastMessageAt'])))
+      ));
     }
 
-    function validWatermark(before, after, uid) {
-      return after.diff(before).affectedKeys().hasOnly([uid]) &&
-        (!after.diff(before).affectedKeys().hasAny([uid]) ||
-          (after.get(uid, null) is timestamp && after[uid] <= request.time &&
-            (!(uid in before) || after[uid] >= before[uid])));
+    function writableChat(data) {
+      let participants = data.participants;
+      return unlocked(data) && (data.type != 'dm' || (
+        participants.size() > 0 && activeSession(participants[0]) &&
+        (participants.size() == 1 || activeSession(participants[1]))
+      ));
     }
 
-    function validReceipts(before, after, uid) {
-      let delivered = after.get('deliveredThrough', {});
-      let read = after.get('readThrough', {});
-      return validWatermark(before.get('deliveredThrough', {}), delivered, uid) &&
-        validWatermark(before.get('readThrough', {}), read, uid) &&
-        (!(uid in read) || (uid in delivered && read[uid] <= delivered[uid]));
+    function chatAllowsWrites(chatId) {
+      let chat = /databases/$(database)/documents/chats/$(chatId);
+      return exists(chat) && writableChat(get(chat).data) && approvedChat(get(chat).data);
     }
 
-    match /pushDevices/{authUid} {
-      allow get, delete: if request.auth != null && request.auth.uid == authUid;
-      allow create, update: if signedSession() && request.auth.uid == authUid &&
-        request.resource.data.keys().hasOnly(['uid', 'token', 'updatedAt']) &&
-        request.resource.data.uid == currentUid() && request.resource.data.token is string &&
-        request.resource.data.token.size() <= 2048 && request.resource.data.updatedAt == request.time;
+    match /users/{userId} {
+      allow read: if true;
+      allow create: if request.auth != null && request.resource.data.uid == userId &&
+        request.resource.data.authUid == request.auth.uid && !('retentionLocked' in request.resource.data);
+      allow update: if request.resource.data.uid == userId && activeProfile(resource.data)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['authUid', 'retentionLocked'])
+        && (resource.data.get('authUid', null) == null || ownsProfile(userId));
+      // Keep expired profiles available until the scheduled job finishes the cascade.
+      allow delete: if activeProfile(resource.data) && (resource.data.get('authUid', null) == null || ownsProfile(userId));
     }
 
-    function chatData(chatId) {
-      return get(/databases/$(database)/documents/chats/$(chatId)).data;
-    }
-
-    function canReadMessages(chatId) {
-      let chat = chatData(chatId);
-      return isMember(chat) && approvedChat(chat);
-    }
-
-    function canRemoveMessage(chatId, message) {
-      let chat = chatData(chatId);
-      let created = message.get('createdAt', null);
-      return isMember(chat) && approvedChat(chat) &&
-        ((message.senderId == currentUid() && (created == null || message.get('deletedForEveryone', false))) ||
-          (created is timestamp && messageTimerElapsed(chat, message.senderId, created)));
-    }
-
-    function messageTimerElapsed(chat, senderId, created) {
-      let profile = get(profilePath(senderId)).data;
-      let expiresAt = profile.get('expiresAt', null);
-      let lifetimeMs = chat.get('disappearingDuration', profile.get('disappearingDuration', 7200000));
-      return expiresAt is number && expiresAt > 0 && lifetimeMs is number && lifetimeMs >= 30000 &&
-        created.toMillis() + lifetimeMs <= request.time.toMillis();
-    }
-
-    function changesOwnReaction(before, after, emoji, uid) {
-      return changesOnlyMe(before.get(emoji, []), after.get(emoji, []), uid);
-    }
-
-    function validMessageEdit(before, after) {
-      let changed = after.diff(before).affectedKeys();
-      let uid = currentUid();
-      let oldReactions = before.get('reactions', {});
-      let newReactions = after.get('reactions', {});
-      return (before.senderId == uid && (
-        (changed.hasOnly(['createdAt']) && !('createdAt' in before) && after.createdAt == request.time) ||
-        (changed.hasOnly(['deletedForEveryone', 'text', 'imageUrl', 'videoUrl', 'fileUrl', 'audioUrl', 'code', 'codeTitle', 'textContent', 'thumbnailUrl']) &&
-          after.get('deletedForEveryone', false) == true &&
-          after.get('text', '') == '🚫 This message was deleted' &&
-          after.get('imageUrl', null) == null && after.get('videoUrl', null) == null &&
-          after.get('fileUrl', null) == null && after.get('audioUrl', null) == null &&
-          after.get('code', null) == null && after.get('codeTitle', null) == null &&
-          after.get('textContent', null) == null && after.get('thumbnailUrl', null) == null)
-      )) ||
-      (changed.hasOnly(['deletedFor']) && changesOnlyMe(before.get('deletedFor', []), after.get('deletedFor', []), uid)) ||
-      (changed.hasOnly(['isPinned']) && after.isPinned is bool) ||
-      (changed.hasOnly(['reactions']) && newReactions.diff(oldReactions).affectedKeys().hasOnly(['👍', '❤️', '😂', '😮', '😢', '🙏']) &&
-        changesOwnReaction(oldReactions, newReactions, '👍', uid) &&
-        changesOwnReaction(oldReactions, newReactions, '❤️', uid) &&
-        changesOwnReaction(oldReactions, newReactions, '😂', uid) &&
-        changesOwnReaction(oldReactions, newReactions, '😮', uid) &&
-        changesOwnReaction(oldReactions, newReactions, '😢', uid) &&
-        changesOwnReaction(oldReactions, newReactions, '🙏', uid));
-    }
-
+    // Chats: Direct messages and groups
     match /chats/{chatId} {
-      allow get: if signedSession() && (resource == null || currentUid() in resource.data.participants);
-      allow list: if isMember(resource.data);
-      allow create: if createChat(request.resource.data, chatId);
-      allow update: if editChat(resource.data, request.resource.data, chatId);
-      allow delete: if isMember(resource.data) && !resource.data.get('retentionLocked', false) &&
-        resource.data.type == 'dm' && resource.data.get('approvalVersion', 0) == 1 && !approvedChat(resource.data);
+      allow read: if true;
+      allow create: if request.resource.data.participants is list && !('retentionLocked' in request.resource.data)
+        && writableChat(request.resource.data)
+        && (request.resource.data.type == 'dm'
+          ? validDirectChat(request.resource.data)
+          : request.resource.data.type == 'group' && activeSession(request.resource.data.createdBy));
+      allow update: if writableChat(resource.data) && validChatUpdate(resource.data, request.resource.data);
+      allow delete: if unlocked(resource.data) && (approvedChat(resource.data) ||
+        resource.data.get('approvalVersion', 0) != 1 ||
+        ownsProfile(resource.data.requestReceiverId) || ownsProfile(resource.data.requestSenderId));
+    }
 
-      match /messages/{messageId} {
-        allow read: if canReadMessages(chatId);
-        allow create: if canSend(chatData(chatId)) && request.resource.data.chatId == chatId &&
-          request.resource.data.senderId == currentUid() && !request.resource.data.get('deletedForEveryone', false) &&
-          (request.resource.data.get('createdAt', null) == request.time ||
-            (!('createdAt' in request.resource.data) && request.resource.data.get('isChunked', false) == true));
-        allow update: if (canSend(chatData(chatId)) ||
-          (chatData(chatId).get('archived', false) && canReadMessages(chatId))) &&
-          validMessageEdit(resource.data, request.resource.data);
-        allow delete: if canRemoveMessage(chatId, resource.data);
+    // Messages: Realtime end-to-end encrypted messaging in chats
+    match /chats/{chatId}/messages/{messageId} {
+      allow read: if true;
+      allow create: if request.resource.data.chatId == chatId && chatAllowsWrites(chatId)
+        && (request.resource.data.senderId == 'system' || activeSession(request.resource.data.senderId));
+      allow update: if chatAllowsWrites(chatId)
+        && request.resource.data.senderId == resource.data.senderId
+        && (resource.data.senderId == 'system' || activeSession(resource.data.senderId));
+      allow delete: if true;
 
-        match /chunks/{chunkId} {
-          function parentMessage() {
-            return get(/databases/$(database)/documents/chats/$(chatId)/messages/$(messageId)).data;
-          }
-
-          allow read: if canReadMessages(chatId) &&
-            (!parentMessage().get('deletedForEveryone', false) || parentMessage().senderId == currentUid());
-          allow create: if canSend(chatData(chatId)) && parentMessage().senderId == currentUid() &&
-            parentMessage().get('isChunked', false) == true && !('createdAt' in parentMessage()) &&
-            request.resource.data.keys().hasOnly(['index', 'data']) &&
-            request.resource.data.index is int && request.resource.data.index >= 0 &&
-            request.resource.data.data is string;
-          allow delete: if canRemoveMessage(chatId, parentMessage());
-        }
+      // Media chunks for large files and videos
+      match /chunks/{chunkId} {
+        allow read, delete: if true;
+        allow create, update: if chatAllowsWrites(chatId)
+          && activeSession(get(/databases/$(database)/documents/chats/$(chatId)/messages/$(messageId)).data.senderId);
       }
     }
 
-    function callParticipant(data) {
-      let uid = currentUid();
-      return signedSession() && (data.callerId == uid || data.get('receiverId', '') == uid ||
-        uid in data.get('participants', []));
-    }
-
-    function editCall(before, after) {
-      let changed = after.diff(before).affectedKeys();
-      let uid = currentUid();
-      return canSend(chatData(before.chatId)) && (
-        (callParticipant(before) && changed.hasOnly(['status', 'callerSignal', 'receiverSignal']) &&
-          (!changed.hasAny(['callerSignal']) || before.callerId == uid) &&
-          (!changed.hasAny(['receiverSignal']) || before.get('receiverId', '') == uid || before.get('isGroup', false))) ||
-        (before.get('isGroup', false) && changed.hasOnly(['participants', 'status']) &&
-          changesOnlyMe(before.participants, after.participants, uid))
-      );
-    }
-
+    // Calls: WebRTC signaling for peer-to-peer encrypted voice calls
     match /calls/{callId} {
-      allow get: if signedSession() && (resource == null ||
-        (callParticipant(resource.data) && canReadMessages(resource.data.chatId)) ||
-        (resource.data.get('isGroup', false) && canReadMessages(resource.data.chatId)));
-      allow list: if callParticipant(resource.data);
-      allow create: if canSend(chatData(request.resource.data.chatId)) &&
-        request.resource.data.callerId == currentUid() && (
-          (request.resource.data.isGroup == true && chatData(request.resource.data.chatId).type == 'group' &&
-            request.resource.data.participants == [currentUid()] && !('receiverId' in request.resource.data)) ||
-          (request.resource.data.isGroup == false && chatData(request.resource.data.chatId).type == 'dm' &&
-            request.resource.data.receiverId != currentUid() &&
-            request.resource.data.receiverId in chatData(request.resource.data.chatId).participants &&
-            request.resource.data.participants == [currentUid(), request.resource.data.receiverId])
-        );
-      allow update: if editCall(resource.data, request.resource.data);
-      allow delete: if callParticipant(resource.data) && canReadMessages(resource.data.chatId);
+      allow read: if true;
+      allow create: if activeSession(request.resource.data.callerId) && chatAllowsWrites(request.resource.data.chatId);
+      allow update: if chatAllowsWrites(resource.data.chatId) && activeSession(resource.data.callerId);
+      allow delete: if true;
     }
   }
 }

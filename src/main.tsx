@@ -2,11 +2,6 @@ import React, { Component, ErrorInfo, ReactNode, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
-import { registerBrowserApp } from './lib/browserApp';
-
-if ('serviceWorker' in navigator) {
-  void registerBrowserApp().catch(error => console.warn('Could not register Chat120:', error));
-}
 
 interface ErrorBoundaryProps {
   children: ReactNode;
