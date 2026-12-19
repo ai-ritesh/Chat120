@@ -461,7 +461,7 @@ export function getAvatarUrl(seed: string, customPhoto?: string): string {
       const animalId = customPhoto.replace('animal:', '');
       return createAnimalSvgDataUri(getAnimalById(animalId));
     }
-    if (customPhoto.startsWith('data:image/') || customPhoto.startsWith('http')) {
+    if (customPhoto.startsWith('data:image/') || customPhoto.startsWith('https://') || customPhoto.startsWith('http://')) {
       return customPhoto;
     }
   }

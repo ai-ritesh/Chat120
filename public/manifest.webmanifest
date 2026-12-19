@@ -1,0 +1,16 @@
+{
+  "id": "/",
+  "name": "Chat120",
+  "short_name": "Chat120",
+  "description": "Private messaging, voice calls, code sharing, and large file transfers.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#111b21",
+  "background_color": "#111b21",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

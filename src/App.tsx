@@ -35,6 +35,7 @@ import {
   uploadBytesResumable,
   getDownloadURL
 } from './lib/firebase';
+import { cacheSessionProfile, readCachedSessionId, sessionErrorMessage } from './lib/sessionStorage';
 import { 
   MessageCircle, 
   Users, 
@@ -104,7 +105,6 @@ import {
   generateVideoThumbnail, 
   WhatsAppProgressRing, 
   MessageUploadingMedia, 
-  ComposerUploadTray,
   sliceFileIntoBase64Chunks,
   assembleChunksToBlob
 } from './components/MediaUploadUI';
@@ -308,6 +308,24 @@ interface UserProfile {
   blockedUsers?: string[];
 }
 
+async function findActiveProfile(authUid: string): Promise<UserProfile | undefined> {
+  const activeProfile = (id: string, profile: UserProfile | undefined) =>
+    profile?.uid === id && profile.authUid === authUid && (!profile.expiresAt || profile.expiresAt > Date.now());
+  const cachedId = readCachedSessionId(authUid);
+  if (cachedId) {
+    const snapshot = await getDocFromServer(doc(db, 'users', cachedId));
+    const profile = snapshot.data() as UserProfile | undefined;
+    if (activeProfile(cachedId, profile)) return profile;
+  }
+
+  const ownedProfiles = await getDocsFromServer(query(collection(db, 'users'), where('authUid', '==', authUid)));
+  return ownedProfiles.docs
+    .map(snapshot => ({ id: snapshot.id, profile: snapshot.data() as UserProfile }))
+    .filter(({ id, profile }) => activeProfile(id, profile))
+    .map(({ profile }) => profile)
+    .sort((first, second) => (second.createdAtMs ?? 0) - (first.createdAtMs ?? 0))[0];
+}
+
 interface Chat {
   id: string;
   type: 'dm' | 'group';
@@ -432,13 +450,14 @@ const formatDatePill = (timestamp: any): string => {
 
 // --- Components ---
 
-const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void }> = ({ onJoin }) => {
+const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; restoreError?: string }> = ({ onJoin, restoreError }) => {
   const [name, setName] = useState('');
   const [selectedAnimal, setSelectedAnimal] = useState('fox');
   const [autoDeleteOption, setAutoDeleteOption] = useState<string>('2h');
   const [assignedUid] = useState(() => generateShortUserId());
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(restoreError ?? '');
+  const joining = useRef(false);
 
   const currentAvatarSvgUri = useMemo(() => {
     return createAnimalSvgDataUri(getAnimalById(selectedAnimal));
@@ -446,6 +465,7 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void }> = ({ on
 
   const handleJoin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (joining.current) return;
     const trimmed = name.trim();
     if (!trimmed) {
       setError('Please enter your name to start chatting');
@@ -457,9 +477,17 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void }> = ({ on
     }
     setError('');
     setLoading(true);
+    joining.current = true;
 
     try {
-      const { user: firebaseUser } = await signInAnonymously(auth);
+      await auth.authStateReady();
+      const firebaseUser = auth.currentUser ?? (await signInAnonymously(auth)).user;
+      const existing = await findActiveProfile(firebaseUser.uid);
+      if (existing) {
+        cacheSessionProfile(existing);
+        onJoin(existing);
+        return;
+      }
 
       const uid = assignedUid;
       const now = Date.now();
@@ -498,13 +526,13 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void }> = ({ on
       });
 
       // Save session to localStorage
-      localStorage.setItem('chat120_user_session', JSON.stringify(profile));
-      localStorage.setItem('chatwave_user_session', JSON.stringify(profile));
+      cacheSessionProfile(profile);
       onJoin(profile);
-    } catch (err: any) {
+    } catch (err) {
       console.error('Failed to create user session', err);
-      setError('Unable to join chat. Please check connection and try again.');
+      setError(sessionErrorMessage(err));
     } finally {
+      joining.current = false;
       setLoading(false);
     }
   };
@@ -1526,7 +1554,8 @@ const MessageBubble: React.FC<{
         {attachmentError && <p role="alert" className="mb-2 text-xs text-amber-300">{attachmentError}</p>}
 
         {/* Standard Text (if not a standalone code block or voice note) */}
-        {!parsedMarkdownCode && message.type !== 'code' && message.type !== 'audio' && message.text && (
+        {!parsedMarkdownCode && message.type !== 'code' && message.type !== 'audio' && message.text &&
+          !(message.type === 'file' && !message.code && message.text === `📄 ${message.fileName}`) && (
           <p className="text-[13px] sm:text-[14px] leading-relaxed pr-12 sm:pr-14 break-words whitespace-pre-wrap min-w-0 max-w-full overflow-hidden">{message.text}</p>
         )}
 
@@ -2983,6 +3012,7 @@ const GroupInfoModal = ({
 export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [restoreError, setRestoreError] = useState('');
   const [chatsLoading, setChatsLoading] = useState(true);
   const [isOffline, setIsOffline] = useState(false);
   const [chats, setChats] = useState<Chat[]>([]);
@@ -3116,35 +3146,22 @@ export default function App() {
       setIsOffline(true);
     }
 
-    // Check stored 120-minute session from localStorage
-    try {
-      const stored = localStorage.getItem('chat120_user_session') || localStorage.getItem('chatwave_user_session');
-      if (stored) {
-        const parsed = JSON.parse(stored) as UserProfile;
-        setUser(parsed);
-        setAuthLoading(false);
-        if (!parsed.expiresAt || Date.now() < parsed.expiresAt) {
-          // Sync with Firestore in background
-          getDoc(doc(db, 'users', parsed.uid)).then(snap => {
-            if (snap.exists()) {
-              const remote = snap.data() as UserProfile;
-              setUser(prev => prev?.uid === parsed.uid ? { ...prev, ...remote, photoURL: getAvatarUrl(remote.uid, remote.photoURL) } : prev);
-            } else {
-              // The user document was deleted (fresh database reset)
-              localStorage.removeItem('chat120_user_session');
-              localStorage.removeItem('chatwave_user_session');
-              setUser(null);
-            }
-          }).catch(() => {});
+    let mounted = true;
+    void (async () => {
+      try {
+        await auth.authStateReady();
+        if (!auth.currentUser) return;
+        const profile = await findActiveProfile(auth.currentUser.uid);
+        if (mounted && profile) {
+          cacheSessionProfile(profile);
+          setUser({ ...profile, photoURL: getAvatarUrl(profile.uid, profile.photoURL) });
         }
-      } else {
-        setUser(null);
-        setAuthLoading(false);
+      } catch (error) {
+        if (mounted) setRestoreError(sessionErrorMessage(error));
+      } finally {
+        if (mounted) setAuthLoading(false);
       }
-    } catch {
-      setUser(null);
-      setAuthLoading(false);
-    }
+    })();
 
     // Check for join code in URL
     const urlParams = new URLSearchParams(window.location.search);
@@ -3156,6 +3173,7 @@ export default function App() {
     }
 
     return () => {
+      mounted = false;
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
@@ -3218,8 +3236,11 @@ export default function App() {
       orderBy('createdAt', 'asc')
     );
 
+    let watching = true;
+    let snapshotNumber = 0;
     const unsubscribe = onSnapshot(q, async (snapshot) => {
-      const rawList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Message));
+      const currentSnapshot = ++snapshotNumber;
+      const rawList = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Message));
       const currentChatId = activeChat.id;
       const currentParticipants = activeChat.participants;
 
@@ -3245,6 +3266,7 @@ export default function App() {
         })
       );
 
+      if (!watching || currentSnapshot !== snapshotNumber) return;
       setMessages(msgList);
 
       if (isInitialChatLoadRef.current) {
@@ -3291,7 +3313,10 @@ export default function App() {
       handleFirestoreError(error, OperationType.LIST, `chats/${activeChat.id}/messages`);
     });
 
-    return unsubscribe;
+    return () => {
+      watching = false;
+      unsubscribe();
+    };
   }, [activeChat?.id, activeChatNeedsApproval, user?.uid]);
 
   // Resolve user profiles for DMs so Friend sees Mine name and Mine sees Friend's name
@@ -3322,13 +3347,14 @@ export default function App() {
   }, [activeChat, user]);
 
   const visibleMessages = useMemo(() => {
-    if (!user || activeChatNeedsApproval) return [];
+    if (!user || !activeChat || activeChatNeedsApproval) return [];
     const now = Date.now();
     const userClearTime = activeChat?.clearedAt?.[user.uid] 
       ? (activeChat.clearedAt[user.uid]?.toMillis ? activeChat.clearedAt[user.uid].toMillis() : new Date(activeChat.clearedAt[user.uid]).getTime())
       : 0;
 
     return messages.filter(m => {
+      if (m.chatId !== activeChat.id) return false;
       // Hidden if deleted for me
       if (m.deletedFor && m.deletedFor.includes(user.uid)) return false;
 
@@ -3354,6 +3380,13 @@ export default function App() {
       return true;
     });
   }, [messages, user, activeChat, activeChatNeedsApproval, activeChatDisappearingMs, timeTick]);
+
+  const pendingUploads = useMemo(() => {
+    const chatId = activeChat?.id;
+    if (!chatId || activeChatNeedsApproval) return [];
+    const savedIds = new Set(messages.filter(message => message.chatId === chatId).map(message => message.id));
+    return activeUploads.filter(upload => upload.chatId === chatId && !savedIds.has(upload.id));
+  }, [activeChat?.id, activeChatNeedsApproval, activeUploads, messages]);
 
   // Dual-speed message and chunk permanent sweeper across active chat and all user chats
   useEffect(() => {
@@ -5302,7 +5335,7 @@ export default function App() {
   }
 
   if (!user) {
-    return <NameEntryScreen onJoin={(newUser) => setUser(newUser)} />;
+    return <NameEntryScreen onJoin={(newUser) => setUser(newUser)} restoreError={restoreError} />;
   }
 
   return (
@@ -6138,7 +6171,7 @@ export default function App() {
                 })}
 
                 {/* Active Media Uploads in current chat stream (WhatsApp-style instant optimistic preview with circular progress & cancel) */}
-                {activeUploads.filter(u => u.chatId === activeChat.id).map(uploadItem => (
+                {pendingUploads.map(uploadItem => (
                   <div key={uploadItem.id} className="flex mb-3.5 justify-end">
                     <div className="w-fit max-w-[94%] sm:max-w-[85%] md:max-w-[75%] min-w-0 overflow-hidden break-words p-2 sm:p-2.5 rounded-2xl shadow-md relative bg-[#005c4b] text-[#e9edef] rounded-tr-none">
                       <MessageUploadingMedia 
@@ -6285,13 +6318,6 @@ export default function App() {
 
               return (
                 <div className="bg-[#202c33] p-2.5 sm:p-3 flex flex-col gap-2 relative border-t border-[#2e3b43]/50 shrink-0 sticky bottom-0 z-30 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
-                  {/* WhatsApp-Style Upload Preview & Progress Tray */}
-                  <ComposerUploadTray 
-                    uploads={activeUploads.filter(u => u.chatId === activeChat.id)}
-                    onCancel={handleCancelUpload}
-                    onRetry={handleRetryUpload}
-                  />
-
                   {/* Quick Emoji Tray */}
                   <AnimatePresence>
                     {showEmojiTray && (

@@ -1,6 +1,5 @@
-// End-to-End Encryption Service for Chat 120 using Web Crypto API (AES-256-GCM)
-// Messages and sensitive content are encrypted client-side with 256-bit keys
-// before transmission to Firestore. Peer-to-peer voice calls use DTLS-SRTP.
+// Client-side payload encoding for stored text and code using Web Crypto API (AES-256-GCM).
+// Conversation IDs are not secrets; Firestore membership rules enforce access control.
 
 class E2EEService {
   private keyCache = new Map<string, CryptoKey>();
@@ -18,7 +17,6 @@ class E2EEService {
     const cached = this.keyCache.get(cacheKey);
     if (cached) return cached;
 
-    // Use Web Crypto SHA-256 to derive a 256-bit key from the shared conversation secret
     const encoder = new TextEncoder();
     const rawSecret = encoder.encode(`chatwave_e2ee_aes256_salt_${cacheKey}`);
     const keyHash = await window.crypto.subtle.digest('SHA-256', rawSecret);
@@ -45,41 +43,57 @@ class E2EEService {
       const iv = window.crypto.getRandomValues(new Uint8Array(12));
       const encoded = new TextEncoder().encode(plaintext);
 
-      const cipherBuffer = await window.crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv },
-        key,
-        encoded
+      const cipherBuffer = new Uint8Array(
+        await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoded)
       );
 
-      const ciphertextBase64 = btoa(String.fromCharCode(...new Uint8Array(cipherBuffer)));
-      const ivBase64 = btoa(String.fromCharCode(...iv));
-
-      return { ciphertext: ciphertextBase64, iv: ivBase64 };
+      let binary = '';
+      for (let offset = 0; offset < cipherBuffer.length; offset += 0x8000) {
+        binary += String.fromCharCode(...cipherBuffer.subarray(offset, offset + 0x8000));
+      }
+      return { ciphertext: btoa(binary), iv: btoa(String.fromCharCode(...iv)) };
     } catch (err) {
-      console.warn('E2EE encryption fallback:', err);
+      console.warn('Message encoding fallback:', err);
       return { ciphertext: plaintext, iv: '' };
     }
+  }
+
+  private async decryptWithKey(cipherBytes: Uint8Array, ivBytes: Uint8Array, key: CryptoKey): Promise<string> {
+    const ivCopy = new Uint8Array(ivBytes);
+    const cipherCopy = new Uint8Array(cipherBytes);
+    const decrypted = await window.crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: ivCopy },
+      key,
+      cipherCopy
+    );
+    return new TextDecoder().decode(decrypted);
   }
 
   /**
    * Decrypts AES-256-GCM ciphertext using the conversation key and IV.
    */
   async decrypt(ciphertext: string, iv?: string, chatId?: string, participants?: string[]): Promise<string> {
-    if (!ciphertext || !iv || !chatId) return ciphertext; // unencrypted legacy message
+    if (!ciphertext || !iv || !chatId) return ciphertext;
+    const ivBytes = Uint8Array.from(atob(iv), c => c.charCodeAt(0));
+    const cipherBytes = Uint8Array.from(atob(ciphertext), c => c.charCodeAt(0));
+
     try {
       const key = await this.getConversationKey(chatId, participants);
-      const ivBytes = Uint8Array.from(atob(iv), c => c.charCodeAt(0));
-      const cipherBytes = Uint8Array.from(atob(ciphertext), c => c.charCodeAt(0));
-
-      const decrypted = await window.crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: ivBytes },
-        key,
-        cipherBytes
-      );
-
-      return new TextDecoder().decode(decrypted);
+      return await this.decryptWithKey(cipherBytes, ivBytes, key);
     } catch (err) {
-      console.warn('E2EE decryption error (displaying as-is):', err);
+      // Archived direct chats lose one participant from `participants`; recover key from dm_<A>_<B>.
+      if (chatId.startsWith('dm_') && (!participants || participants.length !== 2)) {
+        const dmParts = chatId.slice(3).split('_');
+        if (dmParts.length === 2 && dmParts[0] && dmParts[1]) {
+          try {
+            const fallbackKey = await this.getConversationKey(chatId, dmParts);
+            return await this.decryptWithKey(cipherBytes, ivBytes, fallbackKey);
+          } catch {
+            // Fall through to warning below.
+          }
+        }
+      }
+      console.warn('Could not decode stored message:', err);
       return ciphertext;
     }
   }
