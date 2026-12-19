@@ -42,6 +42,10 @@ windows.push({
 });
 await dispatch('push', push);
 assert.equal(notifications.length, 1);
+windows[0].focused = false;
+windows[0].visibilityState = 'visible';
+await dispatch('push', push);
+assert.equal(notifications.length, 1, 'A visible Chat120 tab handles its own alerts');
 await dispatch('notificationclick', click);
 assert(focused);
 assert.equal(received.type, 'chat120-open');

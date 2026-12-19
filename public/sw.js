@@ -7,8 +7,8 @@ self.addEventListener('push', event => {
   if (data?.kind !== 'chat120-message' || typeof data.chatId !== 'string') return;
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    // A focused app handles notifications itself, including suppressing the open chat.
-    if (windows.some(client => client.focused)) return;
+    // Visible tabs handle alerts per conversation, even when the address bar has focus.
+    if (windows.some(client => client.visibilityState === 'visible' || client.focused)) return;
     await self.registration.showNotification('Chat120', {
       body: 'You have a new message.',
       icon: '/icon-192.png',

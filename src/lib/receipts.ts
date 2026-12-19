@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { Timestamp } from 'firebase/firestore';
 import { collection, db, doc, where, onSnapshot, orderBy, query, runTransaction } from './firebase';
-import { trackFocusedChat, closeReadNotifications, notificationsSince, readNotificationPreference, showBrowserNotification } from './browserApp';
+import { trackVisibleChat, closeReadNotifications, notificationsSince, readNotificationPreference, showBrowserNotification } from './browserApp';
 
 export type MessageReceipt = 'Sending' | 'Sent' | 'Delivered' | 'Read';
 
@@ -122,13 +122,15 @@ export function useChatReceipts({
               message.get('deletedForEveryone') || message.get('deletedFor')?.includes(uid) ||
               (firstSnapshot && time < since) || time <= (seenRef.current[id] ?? 0)) continue;
           if (!notificationsRef.current && !readNotificationPreference(uid)) continue;
-          if (document.visibilityState === 'visible' && document.hasFocus() && activeChatRef.current === id) continue;
+          const isViewing = () => document.visibilityState === 'visible' && activeChatRef.current === id;
+          if (isViewing()) continue;
           const chat = labelsRef.current?.[id];
           const name = message.get('senderName') as string | undefined;
           void showBrowserNotification({
             title: chat && name && chat !== name ? name + ' · ' + chat : name || chat || 'Chat120',
             body: 'Sent you a message',
             chatId: id,
+            isViewing,
             sentAt: time,
             tag: 'chat120-' + id + '/' + message.id,
           }).then(sent => { if (!sent) failureRef.current(); });
@@ -144,7 +146,7 @@ export function useChatReceipts({
   }, [uid, idsKey]);
 
   useEffect(() => {
-    if (uid && activeChatId) return trackFocusedChat(activeChatId);
+    if (uid && activeChatId) return trackVisibleChat(activeChatId);
   }, [uid, activeChatId]);
 
   useEffect(() => {

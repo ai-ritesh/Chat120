@@ -124,7 +124,7 @@ export async function setMessageNotifications(uid: string, enabled: boolean, int
 // Chrome releases the shared lock on tab close, even if the page crashes.
 const viewingLock = (chatId: string) => 'chat120-viewing/' + chatId;
 
-export function trackFocusedChat(chatId: string) {
+export function trackVisibleChat(chatId: string) {
   if (!navigator.locks) return;
   let release: (() => void) | undefined;
   const stop = () => {
@@ -132,19 +132,19 @@ export function trackFocusedChat(chatId: string) {
     release = undefined;
   };
   const sync = () => {
-    if (!document.hasFocus() || document.visibilityState !== 'visible') return stop();
+    if (document.visibilityState !== 'visible') return stop();
     if (release) return;
     const held = new Promise<void>(resolve => { release = resolve; });
     void navigator.locks.request(viewingLock(chatId), { mode: 'shared' }, () => held).catch(stop);
   };
   sync();
-  window.addEventListener('focus', sync);
-  window.addEventListener('blur', stop);
+  window.addEventListener('pageshow', sync);
+  window.addEventListener('pagehide', stop);
   document.addEventListener('visibilitychange', sync);
   return () => {
     stop();
-    window.removeEventListener('focus', sync);
-    window.removeEventListener('blur', stop);
+    window.removeEventListener('pageshow', sync);
+    window.removeEventListener('pagehide', stop);
     document.removeEventListener('visibilitychange', sync);
   };
 }
@@ -155,20 +155,25 @@ export async function showBrowserNotification({
   chatId,
   tag,
   sentAt,
+  isViewing,
 }: {
   title: string;
   body: string;
   chatId?: string;
   tag?: string;
   sentAt?: number;
+  isViewing?: () => boolean;
 }) {
   if (typeof window === 'undefined' || !('Notification' in window) || Notification.permission !== 'granted') {
     return false;
   }
-  if (chatId && navigator.locks?.query) {
+  // Registration can finish after the recipient has returned to this conversation.
+  const suppress = async () => {
+    if (isViewing?.()) return true;
+    if (!chatId || !navigator.locks?.query) return false;
     const locks = await navigator.locks.query().catch(() => undefined);
-    if (locks?.held?.some(lock => lock.name === viewingLock(chatId))) return true;
-  }
+    return locks?.held?.some(lock => lock.name === viewingLock(chatId));
+  };
   const notificationTag = tag || `chat120-${chatId || 'alert'}`;
   const options: NotificationOptions = {
     body,
@@ -181,6 +186,7 @@ export async function showBrowserNotification({
   if ('serviceWorker' in navigator) {
     try {
       const swReg = await registerBrowserApp();
+      if (await suppress() || isViewing?.()) return true;
       await swReg.showNotification(title, options);
       return true;
     } catch {
@@ -189,6 +195,7 @@ export async function showBrowserNotification({
   }
 
   try {
+    if (await suppress() || isViewing?.()) return true;
     const notification = new Notification(title, options);
     notification.onclick = () => {
       window.focus();
