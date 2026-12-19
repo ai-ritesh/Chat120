@@ -121,19 +121,53 @@ export async function setMessageNotifications(uid: string, enabled: boolean, int
   return true;
 }
 
+// Chrome releases the shared lock on tab close, even if the page crashes.
+const viewingLock = (chatId: string) => 'chat120-viewing/' + chatId;
+
+export function trackFocusedChat(chatId: string) {
+  if (!navigator.locks) return;
+  let release: (() => void) | undefined;
+  const stop = () => {
+    release?.();
+    release = undefined;
+  };
+  const sync = () => {
+    if (!document.hasFocus() || document.visibilityState !== 'visible') return stop();
+    if (release) return;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    void navigator.locks.request(viewingLock(chatId), { mode: 'shared' }, () => held).catch(stop);
+  };
+  sync();
+  window.addEventListener('focus', sync);
+  window.addEventListener('blur', stop);
+  document.addEventListener('visibilitychange', sync);
+  return () => {
+    stop();
+    window.removeEventListener('focus', sync);
+    window.removeEventListener('blur', stop);
+    document.removeEventListener('visibilitychange', sync);
+  };
+}
+
 export async function showBrowserNotification({
   title,
   body,
   chatId,
   tag,
+  sentAt,
 }: {
   title: string;
   body: string;
   chatId?: string;
   tag?: string;
+  sentAt?: number;
 }) {
   if (typeof window === 'undefined' || !('Notification' in window) || Notification.permission !== 'granted') {
     return false;
+  }
+  if (chatId && navigator.locks?.query) {
+    const locks = await navigator.locks.query().catch(() => undefined);
+    if (locks?.held?.some(lock => lock.name === viewingLock(chatId))) return true;
   }
   const notificationTag = tag || `chat120-${chatId || 'alert'}`;
   const options: NotificationOptions = {
@@ -141,7 +175,7 @@ export async function showBrowserNotification({
     icon: '/icon-192.png',
     badge: '/icon-192.png',
     tag: notificationTag,
-    data: { chatId },
+    data: { chatId, sentAt },
   };
 
   if ('serviceWorker' in navigator) {
@@ -166,5 +200,17 @@ export async function showBrowserNotification({
     return true;
   } catch {
     return false;
+  }
+}
+
+export async function closeReadNotifications(chatId: string, through: number) {
+  if (!('serviceWorker' in navigator)) return;
+  try {
+    const sw = await registerBrowserApp();
+    for (const item of await sw.getNotifications()) {
+      if (item.data?.chatId === chatId && item.data.sentAt <= through) item.close();
+    }
+  } catch {
+    // Browser support for enumerating notifications varies.
   }
 }

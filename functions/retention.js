@@ -1,3 +1,5 @@
+import { expiredProfile } from './message-cleaner.js';
+
 const PAGE_SIZE = 25;
 const RUN_BUDGET_MS = 8 * 60 * 1000;
 
@@ -34,9 +36,8 @@ export async function purgeExpiredSessions(db, { FieldPath, FieldValue, logger, 
 async function claimExpiredProfile(db, profileRef, now) {
   return db.runTransaction(async transaction => {
     const profile = await transaction.get(profileRef);
-    const expiresAt = profile.get('expiresAt');
     // Recheck in the transaction in case the user changed their deadline since the query.
-    if (!Number.isFinite(expiresAt) || expiresAt <= 0 || expiresAt > now) return false;
+    if (!expiredProfile(profile.data(), now)) return false;
     if (!profile.get('retentionLocked')) transaction.update(profileRef, { retentionLocked: true });
     return true;
   });
@@ -82,38 +83,21 @@ async function purgeChat(db, chatRef, uid, FieldPath, FieldValue) {
     const participants = chat.get('participants');
     if (!Array.isArray(participants) || !participants.includes(uid)) return null;
 
-    if (chat.get('type') === 'dm' && participants.length === 2) {
-      const other = participants.find(participant => participant !== uid);
-      if (other) {
-        const profile = await transaction.get(db.collection('users').doc(other));
-        const expiresAt = profile.get('expiresAt');
-        if (profile.exists && (expiresAt === null || expiresAt === 0) && chat.get('requestStatus') === 'accepted') {
-          transaction.update(chatRef, { retentionLocked: true });
-          return 'archive';
-        }
-      }
-    }
     if (chat.get('type') === 'dm' || participants.every(participant => participant === uid)) {
       transaction.update(chatRef, { retentionLocked: true });
-      return 'delete';
+      // Only the expired sender's content is eligible for deletion.
+      return participants.some(participant => participant !== uid) ? 'archive' : 'delete';
     }
     return 'keep';
   });
   if (disposition === null) return;
 
   const messages = chatRef.collection('messages');
-  if (disposition === 'delete') {
-    // Keep the chat document until its descendants are gone, including orphaned chunks.
-    await db.recursiveDelete(messages);
-    await chatRef.delete();
-    return;
-  }
 
   const ownMessages = messages.where('senderId', '==', uid).select();
   while (true) {
     const page = await ownMessages.limit(PAGE_SIZE).get();
     if (page.empty) break;
-    await chatRef.update({ lastMessage: FieldValue.delete() });
     for (const message of page.docs) {
       // Keep a parent document available for the next run if chunk deletion fails.
       await db.recursiveDelete(message.ref.collection('chunks'));
@@ -121,7 +105,18 @@ async function purgeChat(db, chatRef, uid, FieldPath, FieldValue) {
     }
   }
 
-  if (disposition === 'archive') {
+  if (disposition === 'delete' || disposition === 'archive') {
+    const remaining = await messages.select().limit(1).get();
+    if (remaining.empty && disposition === 'delete') {
+      await db.recursiveDelete(messages);
+      await chatRef.delete();
+      return;
+    }
+    if (disposition === 'delete') throw Error('Other senders still own messages in this chat');
+    if (remaining.empty && (await chatRef.get()).get('requestStatus') === 'pending') {
+      await chatRef.delete();
+      return;
+    }
     await chatRef.update({
       participants: FieldValue.arrayRemove(uid), archived: true, retentionLocked: FieldValue.delete(),
       name: 'Archived chat', participantsDetails: FieldValue.delete(), [`clearedAt.${uid}`]: FieldValue.delete(),
@@ -144,10 +139,12 @@ async function purgeChat(db, chatRef, uid, FieldPath, FieldValue) {
       'participants', FieldValue.arrayRemove(uid),
       new FieldPath('participantsDetails', uid), FieldValue.delete(),
       new FieldPath('clearedAt', uid), FieldValue.delete(),
+      new FieldPath('readThrough', uid), FieldValue.delete(),
+      new FieldPath('deliveredThrough', uid), FieldValue.delete(),
       ...(createdByExpiredUser ? ['createdBy', participants[0], 'lastMessage', FieldValue.delete()] : []));
   });
   const remainingChat = await chatRef.get();
-  if (remainingChat.get('retentionLocked')) {
+  if (remainingChat.get('retentionLocked') && (await messages.select().limit(1).get()).empty) {
     await db.recursiveDelete(messages);
     await chatRef.delete();
   }

@@ -24,7 +24,7 @@ async function dispatch(name, event) {
 }
 
 const chatId = 'dm_CW-1111_CW-2222';
-const push = { data: { json: () => ({ data: { kind: 'chat120-message', chatId } }) } };
+const push = { data: { json: () => ({ data: { kind: 'chat120-message', chatId, messageId: 'm1', sentAt: '100' } }) } };
 await dispatch('push', { data: { json: () => ({}) } });
 assert.equal(notifications.length, 0);
 await dispatch('push', push);
@@ -49,6 +49,9 @@ assert.equal(received.chatId, chatId);
 assert.equal(opened.length, 1);
 console.log('Passed simulated background alerts, focused-window suppression, and both notification click paths.');
 
+windows.length = 0;
+await dispatch('push', {data:{json:()=>({data:{kind:'chat120-message', chatId, messageId:'m2', sentAt:'101'}})}});
+assert.notEqual(notifications[0].tag, notifications[1].tag);
 const { sendMessageNotification } = await import('../functions/notifications.js');
 const chat = { type: 'dm', requestStatus: 'accepted', participants: ['a', 'b'] };
 const recipient = { authUid: 'device' };
@@ -67,7 +70,7 @@ const messaging = { sendEachForMulticast: async payload => {
   return { failureCount: 0 };
 } };
 const message = { senderId: 'a', text: 'Private contents' };
-const event = { params: { chatId }, data: {
+const event = { params: { chatId, messageId: 'm1' }, data: {
   after: { exists: true, get: key => message[key], ref: { firestore: db } },
 } };
 const deliver = () => sendMessageNotification(event, messaging, { warn() {} });
@@ -82,11 +85,14 @@ recipient.expiresAt = null;
 chat.requestStatus = 'pending';
 await deliver();
 chat.requestStatus = 'accepted';
+chat.readThrough = { b: { toMillis: () => 100 } };
+await deliver();
+delete chat.readThrough;
 assert.equal(sent.length, 0);
 await deliver();
 assert.equal(sent.length, 1);
 assert.deepEqual(sent[0].tokens, ['fixture']);
-assert.deepEqual(sent[0].data, { kind: 'chat120-message', chatId });
+assert.deepEqual(sent[0].data, { kind: 'chat120-message', chatId, messageId: 'm1', sentAt: '100' });
 await dispatch('push', { data: { json: () => sent[0] } });
 event.data.before = { get: key => message[key] };
 await deliver();

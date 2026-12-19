@@ -1,6 +1,11 @@
 # Chat120 scheduled cleanup
 
-The Firebase function checks every minute for Chat120 IDs whose account timer has ended. For accepted direct chats with a permanent member, it archives that member’s own messages and attachments and deletes the expired sender’s content. It deletes other expired direct chats, removes the expired member's messages and profile details from shared groups, and clears associated call records. The function keeps the profile until cleanup succeeds so the next run can retry an interruption. Sessions with account auto-delete disabled have no deadline for this job.
+These are local implementations until a hosted scheduler is enabled. Use one scheduler to avoid duplicate jobs.
+
+- The account cleaner selects expired temporary IDs and manual deletion markers. In shared chats it removes the expired sender’s messages and attachments and preserves the other sender’s history. The profile remains available for retries until cleanup succeeds.
+- The message cleaner runs separately. It checks the temporary sender’s profile and the chat timer before deleting a message and its Firestore file chunks together. It skips permanent IDs, private profiles, incomplete uploads and disabled timers. Account expiry still removes temporary data.
+- GitHub Actions runs both passes every five minutes when authorized and configured. Alternatively the Firebase schedules run account cleanup every minute and message cleanup every five minutes. Processing can be delayed until a successful run. The Windows task only runs when the PC is available.
+- For local tests use node tests/account-cleaner.mjs, node tests/message-cleaner.mjs, node tests/browser-alerts.mjs and node tests/notifications.mjs. With a loopback Firestore emulator and FIRESTORE_EMULATOR_HOST set, run node tests/firestore-authorization.mjs.
 
 Message alerts work with Chat120 open after the user grants permission. For closed-tab push, configure VITE_FIREBASE_VAPID_KEY with the Firebase web push public key before building the frontend and deploy notifyChat120Message.
 
@@ -40,3 +45,18 @@ The local workflow at `.github/workflows/chat120-cleanup.yml` is inactive by def
 5. This cleanup covers Firestore records. It does not remove anonymous Firebase Authentication accounts, device downloads, or backups.
 
 For a local dry run, set FIRESTORE_EMULATOR_HOST to a loopback emulator and run node functions/run-cleanup.js. The --test-purge argument deletes expired test data only in the local demo-chat120-security project.
+
+## Windows account cleaner
+
+The installed **Chat120 Expired Account Cleaner** task runs every 15 minutes as the signed-in Windows user. Chrome can be closed. The PC must be awake, online and signed in, with a working Firebase CLI login. This is a separate scheduler from GitHub Actions and Cloud Functions. Keep the other schedulers off while using it.
+
+Windows runs a copy under `%LOCALAPPDATA%\Chat120\AccountCleaner`. The last result is in `last-run.log`. Task Scheduler can start, disable or remove the task. The file `firebase-tools.path` points to the Firebase CLI package in the local npm cache. If that cache is removed, reinstall the CLI and update this path. Project edits do not automatically update the installed copy.
+
+For a read-only check from the project folder, run the following in PowerShell.
+
+```powershell
+$env:CHAT120_FIREBASE_TOOLS = (Get-Content -Raw "$env:LOCALAPPDATA\Chat120\AccountCleaner\firebase-tools.path").Trim()
+node functions/clean-expired.mjs
+```
+
+The Windows cleaner only selects positive integer expiry timestamps at or before Firestore server time. It never deletes by name or inactivity. It checks the planned writes again before committing and uses each record’s update time as a precondition. Concurrent edits cancel the batch for retry. Plans above 450 writes or 8 MB stop for manual review. It covers Chat120 Firestore records, not Firebase Authentication, external storage, downloads or backups. On large databases, scans of messages and chunk metadata can consume significant read quota.

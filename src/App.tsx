@@ -119,7 +119,7 @@ import { MAX_SPREADSHEET_PREVIEW_BYTES, readSpreadsheetPreview, type Spreadsheet
 import { Timestamp } from 'firebase/firestore';
 import { removeAccount } from './lib/removeAccount';
 import { showBrowserNotification, hasBackgroundNotifications, isStandaloneApp, setMessageNotifications } from './lib/browserApp';
-import { cacheSessionProfile, readCachedSessionId, sessionErrorMessage } from './lib/sessionStorage';
+import { cacheSessionProfile, forgetCachedProfile, readCachedSessionId, sessionErrorMessage } from './lib/sessionStorage';
 import { receiptStatus, useChatReceipts } from './lib/receipts';
 import { CheckCheck } from 'lucide-react';
 
@@ -514,15 +514,14 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall
       };
 
       const sessionRef = doc(db, 'accountSessions', firebaseUser.uid);
-      const cachedId = readCachedSessionId(firebaseUser.uid);
       const joinedProfile = await runTransaction(db, async transaction => {
         const existing = await transaction.get(sessionRef);
-        const existingId = existing.get('uid') ?? cachedId;
+        // Legacy ownership was checked during restore. A cached ID may already be purged.
+        const existingId = existing.get('uid');
         if (typeof existingId === 'string' && existingId && !existingId.includes('/')) {
           const result = await transaction.get(doc(db, 'users', existingId));
           const remote = result.data() as UserProfile | undefined;
           if (remote?.authUid === firebaseUser.uid && (!remote.expiresAt || remote.expiresAt > Date.now())) {
-            if (!existing.exists()) transaction.set(sessionRef, { uid: existingId });
             return remote;
           }
         }
@@ -3323,7 +3322,10 @@ export default function App() {
             .sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0));
           remote = active.find(profile => profile.uid === cachedId) ?? active[0];
         }
-        if (!remote || remote.authUid !== authUser.uid || (remote.expiresAt && remote.expiresAt <= Date.now())) return;
+        if (!remote || remote.authUid !== authUser.uid || (remote.expiresAt && remote.expiresAt <= Date.now())) {
+          if (mounted) forgetCachedProfile(authUser.uid);
+          return;
+        }
         if (!session.exists()) await setDoc(sessionRef, { uid: remote.uid });
         const restored = { ...remote, photoURL: getAvatarUrl(remote.uid, remote.photoURL) };
         cacheSessionProfile(restored);

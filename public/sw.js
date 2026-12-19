@@ -13,8 +13,8 @@ self.addEventListener('push', event => {
       body: 'You have a new message.',
       icon: '/icon-192.png',
       badge: '/icon-192.png',
-      tag: 'chat120-' + data.chatId,
-      data: { chatId: data.chatId },
+      tag: 'chat120-' + data.chatId + '/' + (data.messageId || event.data.json().fcmMessageId || crypto.randomUUID()),
+      data: { chatId: data.chatId, sentAt: Number(data.sentAt) },
     });
   })());
 });

@@ -14,6 +14,17 @@ export function readCachedSessionId(authUid: string): string | undefined {
   }
 }
 
+export function forgetCachedProfile(authUid: string) {
+  try {
+    for (const key of [SESSION_KEY, PREVIOUS_SESSION_KEY]) {
+      const saved = localStorage.getItem(key);
+      if (saved && JSON.parse(saved)?.authUid === authUid) localStorage.removeItem(key);
+    }
+  } catch {
+    // An inaccessible cache cannot restore a profile without server confirmation.
+  }
+}
+
 export function cacheSessionProfile(profile: { uid: string }) {
   try {
     const value = JSON.stringify(profile);

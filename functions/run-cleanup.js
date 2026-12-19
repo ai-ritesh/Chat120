@@ -1,5 +1,6 @@
 import { Firestore, FieldPath, FieldValue } from '@google-cloud/firestore';
 import { purgeExpiredSessions } from './retention.js';
+import { purgeTemporaryMessages } from './message-cleaner.js';
 
 const env = process.env;
 const local = /^(localhost|127\.0\.0\.1):\d+$/.test(env.FIRESTORE_EMULATOR_HOST ?? '');
@@ -16,11 +17,17 @@ const db = new Firestore({
 });
 try {
   if (local ? process.argv.includes('--test-purge') : scheduled) {
-    const result = await purgeExpiredSessions(db, {
-      FieldPath, FieldValue, logger: console, budgetMs: 180000,
-    });
-    console.log('Expired session cleanup', result);
-    if (result.failed) process.exitCode = 1;
+    // A failure in one pass must not suppress the other cleaner.
+    for (const cleaner of [purgeExpiredSessions, purgeTemporaryMessages]) {
+      try {
+        const result = await cleaner(db, { FieldPath, FieldValue, logger: console, budgetMs: 90000 });
+        console.log(cleaner.name, result);
+        if (result.failed) process.exitCode = 1;
+      } catch (error) {
+        console.error(cleaner.name, error.code ?? 'failed');
+        process.exitCode = 1;
+      }
+    }
   } else {
     const check = await db.collection('users').where('expiresAt', '>', 0)
       .where('expiresAt', '<=', Date.now()).select().limit(1).get();

@@ -1,3 +1,4 @@
+import { purgeTemporaryMessages } from '../functions/message-cleaner.js';
 import { removeAccount } from '../src/lib/removeAccount.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -154,6 +155,26 @@ try {
   await deny(getDoc(chat(sender, dmId)));
   const admin = new Firestore({ projectId, databaseId });
   try {
+    const temporary = 'timer-' + suffix;
+    const timerChat = admin.doc('chats/timer-' + suffix);
+    const temporaryMessage = timerChat.collection('messages').doc('temporary');
+    const permanentMessage = timerChat.collection('messages').doc('permanent');
+    const oldTime = new Date(Date.now() - 7201000);
+    await admin.doc('users/' + temporary).set({uid:temporary, expiresAt:Date.now()+3600000,isTemporary:true,isPublic:true});
+    await timerChat.set({participants:[temporary,publicUser.uid],type:'dm',requestStatus:'accepted',
+      disappearingDuration:30000, lastMessageAt:oldTime, lastMessage:'File'});
+    for (const [ref, senderId] of [[temporaryMessage,temporary],[permanentMessage,publicUser.uid]]) {
+      await ref.set({senderId, createdAt:oldTime, isChunked:true});
+      await ref.collection('chunks').doc('0').set({index:0,data:'fixture'});
+    }
+    const timerResult = await purgeTemporaryMessages(admin, {FieldValue,logger:console});
+    assert.equal(timerResult.failed,0);
+    assert(!(await temporaryMessage.get()).exists);
+    assert(!(await temporaryMessage.collection('chunks').doc('0').get()).exists);
+    assert((await permanentMessage.get()).exists);
+    assert((await permanentMessage.collection('chunks').doc('0').get()).exists);
+    assert.equal((await timerChat.get()).get('lastMessage'), undefined);
+    assert.equal((await purgeTemporaryMessages(admin,{FieldValue,logger:console})).deleted,0);
     const legacy = client('legacy');
     await admin.collection('users').doc(legacy.uid).set({ uid: legacy.uid, authUid: legacy.authUid, expiresAt: null });
     const profiles = collection(legacy.db, 'users');

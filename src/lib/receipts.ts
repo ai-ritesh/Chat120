@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { Timestamp } from 'firebase/firestore';
-import { collection, db, doc, limit, onSnapshot, orderBy, query, runTransaction } from './firebase';
-import { notificationsSince, readNotificationPreference, showBrowserNotification } from './browserApp';
+import { collection, db, doc, where, onSnapshot, orderBy, query, runTransaction } from './firebase';
+import { trackFocusedChat, closeReadNotifications, notificationsSince, readNotificationPreference, showBrowserNotification } from './browserApp';
 
 export type MessageReceipt = 'Sending' | 'Sent' | 'Delivered' | 'Read';
 
@@ -90,69 +90,68 @@ export function useChatReceipts({
       if (!activeSet.has(known)) latestTimes.current.delete(known);
     }
 
-    const listeners = ids.map(id => onSnapshot(
-      query(collection(db, 'chats', id, 'messages'), orderBy('createdAt', 'desc'), limit(1)),
-      { includeMetadataChanges: true },
-      snapshot => {
-        if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
-        const latestDoc = snapshot.docs[0];
+    const listeners = ids.map(id => {
+      // Listen from the last confirmed receipt. A limit(1) query drops bursts.
+      const cursor = Math.max(seenRef.current[id] ?? 0, latestTimes.current.get(id) ?? 0);
+      const messages = query(collection(db, 'chats', id, 'messages'),
+        where('createdAt', '>', new Date(Math.floor(cursor))), orderBy('createdAt', 'asc'));
+      let initial = true;
+      return onSnapshot(messages, { includeMetadataChanges: true }, snapshot => {
+        if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) {
+          initial = true;
+          return;
+        }
+        // The first server snapshot may follow cached and pending snapshots.
+        const docs = initial ? snapshot.docs : snapshot.docChanges({ includeMetadataChanges: true })
+          .filter(change => change.type !== 'removed').map(change => change.doc);
         const firstSnapshot = !latestTimes.current.has(id);
-        if (!latestDoc) {
-          if (firstSnapshot) latestTimes.current.set(id, 0);
-          return;
-        }
-        const through = latestDoc.get('createdAt') as Timestamp | undefined;
-        if (!through?.toMillis || through.toMillis() < (latestTimes.current.get(id) ?? 0)) return;
-        latestTimes.current.set(id, through.toMillis());
-        void advanceReceipt(id, uid, through, false).catch(() => {});
-
-        const senderId = latestDoc.get('senderId') as string | undefined;
-        const senderName = latestDoc.get('senderName') as string | undefined;
-        const deletedForEveryone = Boolean(latestDoc.get('deletedForEveryone'));
-        const key = id + '/' + latestDoc.id;
-
-        if (!senderId || senderId === uid || deletedForEveryone || latestDoc.get('deletedFor')?.includes(uid)) {
-          notifiedIdsRef.current.add(key);
-          return;
-        }
-        if (blockedRef.current?.includes(senderId)) {
-          notifiedIdsRef.current.add(key);
-          return;
-        }
-
-        // Use the last confirmed delivery from before this snapshot on Chrome restart.
+        initial = false;
+        if (firstSnapshot) latestTimes.current.set(id, 0);
         const since = notificationsSince(uid, startedAtRef.current);
-        const isFreshMessage = (!firstSnapshot || through.toMillis() >= since) && through.toMillis() > (seenRef.current[id] ?? 0);
-        if (notifiedIdsRef.current.has(key)) return;
-        notifiedIdsRef.current.add(key);
-
-        if (
-          isFreshMessage &&
-          (notificationsRef.current || readNotificationPreference(uid)) &&
-          (document.visibilityState !== 'visible' || !document.hasFocus() || activeChatRef.current !== id)
-        ) {
-          const chatTitle = labelsRef.current?.[id];
-          const title = chatTitle && senderName && chatTitle !== senderName
-            ? `${senderName} · ${chatTitle}`
-            : (senderName || chatTitle || 'Chat120');
+        let newest: Timestamp | undefined;
+        for (const message of docs) {
+          const sent = message.get('createdAt') as Timestamp | undefined;
+          if (!sent?.toMillis) continue;
+          const time = sent.toMillis();
+          const key = id + '/' + message.id;
+          if (notifiedIdsRef.current.has(key)) continue;
+          notifiedIdsRef.current.add(key);
+          if (!newest || time > newest.toMillis()) newest = sent;
+          const sender = message.get('senderId') as string | undefined;
+          if (!sender || sender === uid || blockedRef.current?.includes(sender) ||
+              message.get('deletedForEveryone') || message.get('deletedFor')?.includes(uid) ||
+              (firstSnapshot && time < since) || time <= (seenRef.current[id] ?? 0)) continue;
+          if (!notificationsRef.current && !readNotificationPreference(uid)) continue;
+          if (document.visibilityState === 'visible' && document.hasFocus() && activeChatRef.current === id) continue;
+          const chat = labelsRef.current?.[id];
+          const name = message.get('senderName') as string | undefined;
           void showBrowserNotification({
-            title,
-            body: through.toMillis() < startedAtRef.current ? 'You have unread messages' : 'Sent you a message',
+            title: chat && name && chat !== name ? name + ' · ' + chat : name || chat || 'Chat120',
+            body: 'Sent you a message',
             chatId: id,
-            tag: `chat120-${id}`,
+            sentAt: time,
+            tag: 'chat120-' + id + '/' + message.id,
           }).then(sent => { if (!sent) failureRef.current(); });
         }
-      },
-      error => console.warn('Could not track delivery:', error.code),
-    ));
+        if (newest && newest.toMillis() > (latestTimes.current.get(id) ?? 0)) {
+          latestTimes.current.set(id, newest.toMillis());
+          void advanceReceipt(id, uid, newest, false).catch(() => {});
+        }
+      }, error => console.warn('Could not track delivery:', error.code));
+    });
 
     return () => listeners.forEach(stop => stop());
   }, [uid, idsKey]);
 
   useEffect(() => {
+    if (uid && activeChatId) return trackFocusedChat(activeChatId);
+  }, [uid, activeChatId]);
+
+  useEffect(() => {
     if (!uid || !activeChatId || !visibleThrough?.toMillis) return;
     const readWhenFocused = () => {
       if (document.visibilityState === 'visible' && document.hasFocus()) {
+        void closeReadNotifications(activeChatId, visibleThrough.toMillis());
         void advanceReceipt(activeChatId, uid, visibleThrough, true).catch(() => {});
       }
     };

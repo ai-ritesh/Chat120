@@ -10,7 +10,11 @@ export async function sendMessageNotification(event, messaging, logger) {
 
   if (chat.type === 'dm' && chat.requestStatus !== 'accepted') return;
 
+  const createdAt = after.get('createdAt');
+  const sentAt = createdAt.toMillis?.() ?? Number(createdAt);
   const recipients = await Promise.all(chat.participants.filter(uid => uid !== sender).map(async uid => {
+    if (after.get('deletedFor')?.includes(uid) || chat.readThrough?.[uid]?.toMillis?.() >= sentAt ||
+        chat.clearedAt?.[uid]?.toMillis?.() >= sentAt) return null;
     const profile = (await db.collection('users').doc(uid).get()).data();
     if (!profile?.authUid || profile.retentionLocked || (profile.expiresAt > 0 && profile.expiresAt <= Date.now()) ||
       profile.blockedUsers?.includes(sender)) return null;
@@ -22,7 +26,7 @@ export async function sendMessageNotification(event, messaging, logger) {
   if (!tokens.length) return;
   const result = await messaging.sendEachForMulticast({
     tokens,
-    data: { kind: 'chat120-message', chatId },
+    data: { kind: 'chat120-message', chatId, messageId: event.params.messageId, sentAt: String(sentAt) },
     webpush: { headers: { TTL: '60' } },
   });
   if (!result.failureCount) return;

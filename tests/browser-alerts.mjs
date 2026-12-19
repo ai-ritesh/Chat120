@@ -9,7 +9,10 @@ const Notification = { permission: 'default', requestPermission: async () => Not
 const window = { Notification, addEventListener() {} };
 const navigator = { serviceWorker: {
   register: async () => {},
-  ready: Promise.resolve({ showNotification: async (title, options) => alerts.push({ title, options }) }),
+  ready: Promise.resolve({
+    showNotification: async (title, options) => alerts.push({ title, options }),
+    getNotifications: async () => alerts.map(item => ({ data: item.options.data, close() { item.closed = true; } })),
+  }),
 } };
 const localStorage = {
   setItem: (key, val) => storage.set(key, val),
@@ -20,7 +23,7 @@ const modules = {
   react: { useRef: current => ({ current }), useEffect: fn => fn() },
   './firebase': {
     auth: { currentUser: { uid: 'auth' } },
-    collection: (_, name, id) => id, query: id => id, limit() {}, orderBy() {}, doc() {},
+    collection: (_, name, id) => id, query: id => id, where() {}, orderBy() {}, doc() {},
     runTransaction: async () => {}, onSnapshot: (id, options, cb) => { listeners[id] = cb; },
   },
 };
@@ -44,7 +47,8 @@ function open(seen = 0) {
 }
 async function send(chat, id, time, extra = {}) {
   const data = { createdAt: { toMillis: () => time }, senderId: 'peer', ...extra };
-  listeners[chat]({ metadata: {}, docs: [{ id, get: key => data[key] }] });
+  const docs = [{ id, get: key => data[key] }];
+  listeners[chat]({ metadata: {}, docs, docChanges: () => docs.map(doc => ({type:'added', doc})) });
   await new Promise(resolve => setImmediate(resolve));
 }
 const now = Date.now();
@@ -63,9 +67,25 @@ document.visibilityState = 'hidden';
 await send('a', 'new', now + 3);
 assert.equal(alerts.length, 2);
 assert.equal(alerts[1].options.data.chatId, 'a');
+const docs = ['burst1', 'burst2', 'burst3'].map((id, index) => {
+  const data = {senderId:'peer', createdAt:{toMillis:()=>now + 5 + index}};
+  return {id, get:key=>data[key]};
+});
+const batch = {metadata:{},docs,docChanges:()=>docs.map(doc=>({type:'added',doc}))};
+listeners.a(batch);
+listeners.a(batch);
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(alerts.length, 5);
+assert.equal(new Set(alerts.map(item => item.options.tag)).size, 5);
+await browser.closeReadNotifications('a', now + 6);
+assert.deepEqual(alerts.map(item=>!!item.closed), [false,true,true,true,false]);
+navigator.locks = { query: async () => ({ held: [{name:'chat120-viewing/b'}] }) };
+await send('b', 'visible-in-another-tab', now + 8);
+assert.equal(alerts.length, 5);
+delete navigator.locks;
 await browser.setMessageNotifications('me', false);
-await send('b', 'disabled', now + 4);
-assert.equal(alerts.length, 2);
+await send('b', 'disabled', now + 8);
+assert.equal(alerts.length, 5);
 Notification.permission = 'denied';
 assert.equal(await browser.showBrowserNotification({ title: 'Test', body: 'Test' }), false);
 console.log('Browser simulation passed for per-ID permission, clock skew, duplicate, active, blocked and hidden chat alerts.');

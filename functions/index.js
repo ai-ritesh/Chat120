@@ -6,6 +6,7 @@ import { onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { initializeApp } from 'firebase-admin/app';
 import { getMessaging } from 'firebase-admin/messaging';
 import { sendMessageNotification } from './notifications.js';
+import { purgeTemporaryMessages } from './message-cleaner.js';
 import { purgeExpiredSessions } from './retention.js';
 
 const databaseId = defineString('CHAT120_DATABASE_ID', {
@@ -33,6 +34,23 @@ export const purgeExpiredChat120Sessions = onSchedule({
   try {
     const result = await purgeExpiredSessions(db, { FieldPath, FieldValue, logger });
     if (result.deleted || result.failed) logger.info('Chat120 retention run', result);
+  } finally {
+    await db.terminate();
+  }
+});
+
+export const purgeTimedChat120Messages = onSchedule({
+  schedule: 'every 5 minutes',
+  timeZone: 'UTC',
+  region: 'asia-southeast1',
+  concurrency: 1,
+  maxInstances: 1,
+  timeoutSeconds: 240,
+}, async () => {
+  const db = new Firestore({ databaseId: databaseId.value() });
+  try {
+    const result = await purgeTemporaryMessages(db, { FieldValue, logger });
+    if (result.deleted || result.failed) logger.info('Chat120 message cleanup', result);
   } finally {
     await db.terminate();
   }
