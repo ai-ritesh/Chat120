@@ -25,10 +25,10 @@ import {
   getDocs,
   getDocsFromServer,
   deleteDoc,
-  deleteField,
   writeBatch,
   runTransaction,
   arrayRemove,
+  arrayUnion,
   limit,
   ref,
   uploadBytes,
@@ -104,7 +104,6 @@ import {
   generateVideoThumbnail, 
   WhatsAppProgressRing, 
   MessageUploadingMedia, 
-  ComposerUploadTray,
   sliceFileIntoBase64Chunks,
   assembleChunksToBlob
 } from './components/MediaUploadUI';
@@ -117,6 +116,12 @@ import {
   OfficeIcon 
 } from './components/OfficeFileViewer';
 import { MAX_SPREADSHEET_PREVIEW_BYTES, readSpreadsheetPreview, type SpreadsheetSheetPreview } from './lib/spreadsheetPreview';
+import { Timestamp } from 'firebase/firestore';
+import { setMessageNotifications } from './lib/browserApp';
+import { receiptStatus, useChatReceipts } from './lib/receipts';
+import { CheckCheck } from 'lucide-react';
+
+type InstallPrompt = Event & { prompt: () => Promise<void> };
 import { 
   getAvatarUrl, 
   ANIMAL_AVATARS, 
@@ -139,7 +144,7 @@ export const AUTO_DELETE_OPTIONS = [
   { id: '6h', label: '6 Hours', ms: 6 * 60 * 60 * 1000 },
   { id: '12h', label: '12 Hours', ms: 12 * 60 * 60 * 1000 },
   { id: '24h', label: '24 Hours', ms: 24 * 60 * 60 * 1000 },
-  { id: 'never', label: 'Never (Turn Off Auto-Delete)', ms: null },
+  { id: 'never', label: 'Permanent (Keep ID and Data)', ms: null },
 ];
 
 export const DISAPPEARING_MESSAGE_OPTIONS = [
@@ -156,7 +161,8 @@ export const DISAPPEARING_MESSAGE_OPTIONS = [
 
 export const DEFAULT_DISAPPEARING_MS = 2 * 60 * 60 * 1000;
 
-export function getDisappearingDuration(chat?: { disappearingDuration?: number | null } | null, user?: { disappearingDuration?: number | null } | null): number | null {
+export function getDisappearingDuration(chat?: { disappearingDuration?: number | null } | null, user?: { disappearingDuration?: number | null; expiresAt?: number | null } | null): number | null {
+  if (user && (user.expiresAt === null || user.expiresAt === 0)) return null;
   if (chat && chat.disappearingDuration !== undefined) {
     return chat.disappearingDuration;
   }
@@ -291,6 +297,7 @@ function handleFirestoreError(error: unknown, operationType: OperationType, path
 }
 
 interface UserProfile {
+  isPublic?: boolean;
   authUid?: string;
   uid: string;
   displayName: string;
@@ -309,6 +316,9 @@ interface UserProfile {
 }
 
 interface Chat {
+  archived?: boolean;
+  deliveredThrough?: Record<string, any>;
+  readThrough?: Record<string, any>;
   id: string;
   type: 'dm' | 'group';
   name: string;
@@ -331,6 +341,20 @@ interface Chat {
 function needsChatApproval(chat: Chat) {
   return chat.type === 'dm' && chat.participants.length > 1 &&
     !(chat.requestStatus === 'accepted' && chat.acceptedAt?.toMillis);
+}
+
+function groupInviteChatId(code: string) {
+  return /^([A-Za-z0-9]{20})\.[a-f0-9]{32}$/.exec(code)?.[1];
+}
+
+function normalizeGroupInvite(input: string) {
+  const value = input.trim();
+  const invite = /[?#&]join=([A-Za-z0-9.]+)/.exec(value);
+  return invite?.[1] ?? value;
+}
+
+function makeGroupInvite(chatId: string) {
+  return `${chatId}.${crypto.randomUUID().replaceAll('-', '')}`;
 }
 
 interface Message {
@@ -432,10 +456,11 @@ const formatDatePill = (timestamp: any): string => {
 
 // --- Components ---
 
-const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void }> = ({ onJoin }) => {
+const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall?: () => void }> = ({ onJoin, onInstall }) => {
   const [name, setName] = useState('');
   const [selectedAnimal, setSelectedAnimal] = useState('fox');
   const [autoDeleteOption, setAutoDeleteOption] = useState<string>('2h');
+  const [publicProfile, setPublicProfile] = useState(false);
   const [assignedUid] = useState(() => generateShortUserId());
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -470,6 +495,7 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void }> = ({ on
       const profile: UserProfile = {
         uid,
         authUid: firebaseUser.uid,
+        isPublic: publicProfile,
         displayName: trimmed,
         username: trimmed.toLowerCase().replace(/\s+/g, '_'),
         photoURL: `animal:${selectedAnimal}`,
@@ -482,9 +508,12 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void }> = ({ on
       };
 
       // Save to Firestore
-      await setDoc(doc(db, 'users', uid), {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'accountSessions', firebaseUser.uid), { uid });
+      batch.set(doc(db, 'users', uid), {
         uid: profile.uid,
         authUid: firebaseUser.uid,
+        isPublic: profile.isPublic,
         displayName: profile.displayName,
         username: profile.username,
         photoURL: profile.photoURL,
@@ -496,6 +525,8 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void }> = ({ on
         isTemporary: durationMs !== null,
         lastActiveAt: serverTimestamp()
       });
+
+      await batch.commit();
 
       // Save session to localStorage
       localStorage.setItem('chat120_user_session', JSON.stringify(profile));
@@ -522,6 +553,7 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void }> = ({ on
         className="bg-[#202c33] p-4 sm:p-5 rounded-3xl shadow-2xl w-full max-w-md border border-[#3b4a54]/80 relative z-10 flex flex-col gap-2.5 max-h-[96dvh] overflow-y-auto no-scrollbar my-auto"
       >
         {/* CENTERED PROJECT NAME & BRANDING */}
+        {onInstall && <button type="button" onClick={onInstall} className="self-end rounded-lg px-3 py-1.5 text-sm text-emerald-300">Install Chat120</button>}
         <div className="text-center flex flex-col items-center pb-2 border-b border-[#3b4a54]/40 shrink-0">
           <div className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-[#00a884] via-[#05cd99] to-[#25d366] flex items-center justify-center text-white shadow-lg shadow-[#00a884]/25 mb-1">
             <MessageCircle className="w-6 h-6 fill-current" />
@@ -530,12 +562,12 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void }> = ({ on
             Chat 120
           </h1>
           <p className="text-xs text-[#8696a0] mt-0.5 font-medium">
-            120-Minute Ephemeral Encrypted Messaging
+            120-Minute Private Messaging
           </p>
           <div className="flex items-center gap-1.5 mt-1">
             <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#111b21] border border-[#00a884]/30 text-[10px] text-[#00a884] font-semibold">
               <span className="w-1.5 h-1.5 rounded-full bg-[#00a884] animate-pulse"></span>
-              <span>AES-256-GCM E2EE • DTLS Voice</span>
+              <span>Member-only chats • Encrypted voice</span>
             </span>
           </div>
         </div>
@@ -623,6 +655,10 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void }> = ({ on
         </div>
 
         {/* 120-Minute Auto-Delete Duration Options */}
+        <label className="flex items-center justify-between gap-2 px-2 text-xs text-[#e9edef]">
+          Public profile · People can message you directly
+          <input type="checkbox" checked={publicProfile} onChange={event => setPublicProfile(event.target.checked)} />
+        </label>
         <div className="bg-[#111b21] p-2 rounded-2xl border border-[#3b4a54]/60 space-y-1 shrink-0">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-1.5">
@@ -877,7 +913,7 @@ const FindPeopleModal: React.FC<{
                       className="px-3.5 py-1.5 bg-[#00a884] hover:bg-[#008f6f] text-white text-xs font-semibold rounded-xl transition flex items-center gap-1.5 shrink-0 shadow-sm"
                     >
                       <UserPlus className="w-3.5 h-3.5" />
-                      <span>Send Request</span>
+                      <span>{u.isPublic ? 'Message' : 'Send Request'}</span>
                     </button>
                   )}
                 </div>
@@ -1186,6 +1222,7 @@ const MessageBubble: React.FC<{
   onCancelUpload?: (uploadId: string) => void;
   onRetryUpload?: (uploadId: string) => void;
   onOpenSpreadsheet?: (fileName: string, sheets: SpreadsheetSheetPreview[], downloadUrl?: string) => void;
+  receipt?: 'Sent' | 'Delivered' | 'Read';
   onOpenTextDoc?: (fileName: string, textContent: string, downloadUrl?: string) => void;
   onOpenDocDetails?: (fileName: string, fileSize?: number, downloadUrl?: string, onPreviewSpreadsheet?: () => void) => void;
 }> = ({ 
@@ -1204,6 +1241,7 @@ const MessageBubble: React.FC<{
   onCancelUpload,
   onRetryUpload,
   onOpenSpreadsheet,
+  receipt,
   onOpenTextDoc,
   onOpenDocDetails
 }) => {
@@ -1526,7 +1564,8 @@ const MessageBubble: React.FC<{
         {attachmentError && <p role="alert" className="mb-2 text-xs text-amber-300">{attachmentError}</p>}
 
         {/* Standard Text (if not a standalone code block or voice note) */}
-        {!parsedMarkdownCode && message.type !== 'code' && message.type !== 'audio' && message.text && (
+        {!parsedMarkdownCode && message.type !== 'code' && message.type !== 'audio' && message.text &&
+          !(message.type === 'file' && !message.code && message.text === `📄 ${message.fileName}`) && (
           <p className="text-[13px] sm:text-[14px] leading-relaxed pr-12 sm:pr-14 break-words whitespace-pre-wrap min-w-0 max-w-full overflow-hidden">{message.text}</p>
         )}
 
@@ -1562,7 +1601,14 @@ const MessageBubble: React.FC<{
           <span className="text-[10px] text-[#8696a0]">
             {message.createdAt ? format(message.createdAt.toDate ? message.createdAt.toDate() : new Date(message.createdAt), 'HH:mm') : ''}
           </span>
-          {isOwn && <Check className="w-3 h-3 text-[#53bdeb]" />}
+          {isOwn && (
+            <span aria-label={message.createdAt ? receipt : 'Sending'} title={message.createdAt ? receipt : 'Sending'}>
+              {!message.createdAt ? <Clock className="h-3 w-3 text-[#8696a0]" />
+                : receipt === 'Delivered' || receipt === 'Read'
+                  ? <CheckCheck className={cn('h-3.5 w-3.5', receipt === 'Read' ? 'text-[#53bdeb]' : 'text-[#a7b4bc]')} />
+                  : <Check className="h-3 w-3 text-[#a7b4bc]" />}
+            </span>
+          )}
         </div>
 
         {/* Quick Menu Dropdown Chevron on the message bubble (WhatsApp Style) */}
@@ -1689,7 +1735,7 @@ const ProfileModal = ({
   onClearData,
   onDeleteAccount,
   onUpdateExpiry,
-  onUpdateDisappearingDuration
+  onUpdateDisappearingDuration, onTogglePublic, onToggleNotifications, notificationsEnabled, onInstall
 }: { 
   user: UserProfile, 
   onClose: () => void, 
@@ -1702,7 +1748,11 @@ const ProfileModal = ({
   onClearData?: () => Promise<void> | void,
   onDeleteAccount?: () => Promise<void> | void,
   onUpdateExpiry?: (durationMs: number | null) => Promise<void> | void,
-  onUpdateDisappearingDuration?: (durationMs: number | null) => Promise<void> | void
+  onUpdateDisappearingDuration?: (durationMs: number | null) => Promise<void> | void,
+  onTogglePublic: () => void,
+  onToggleNotifications: () => void,
+  notificationsEnabled: boolean,
+  onInstall?: () => void
 }) => {
   const [activeTab, setActiveTab] = useState<'profile' | 'timer' | 'share' | 'data'>('profile');
   const [name, setName] = useState(user.displayName);
@@ -2165,7 +2215,7 @@ const ProfileModal = ({
               <div className="bg-white p-2.5 rounded-2xl shadow-md">
                 <QRCodeSVG value={profileUrl || user.uid} size={120} />
               </div>
-              <p className="text-[#8696a0] text-[10px] mt-2 text-center">Scan to start a direct encrypted chat with you</p>
+              <p className="text-[#8696a0] text-[10px] mt-2 text-center">Scan to request a direct chat with you</p>
             </div>
 
             {/* Profile URL section */}
@@ -2201,19 +2251,29 @@ const ProfileModal = ({
         {/* Tab 4: Account & Data Privacy */}
         {activeTab === 'data' && (
           <div className="flex-1 overflow-y-auto pr-0.5 custom-scrollbar space-y-3 py-1">
-            {/* End-to-End Encryption Security Card */}
+            <div className="space-y-2 rounded-2xl bg-[#111b21] p-3 text-sm text-[#e9edef]">
+              <label className="flex items-center justify-between gap-3">
+                <span>Public profile <span className="block text-xs text-[#8696a0]">People can message you without a request.</span></span>
+                <input type="checkbox" checked={user.isPublic === true} onChange={onTogglePublic} />
+              </label>
+              <button type="button" onClick={onToggleNotifications} className="block rounded-lg bg-[#202c33] px-3 py-1.5">
+                {notificationsEnabled ? 'Turn off message notifications' : 'Enable message notifications'}
+              </button>
+              {onInstall && <button type="button" onClick={onInstall} className="block rounded-lg bg-[#202c33] px-3 py-1.5">Install Chat120</button>}
+            </div>
+            {/* Chat privacy card */}
             <div className="bg-[#111b21] p-3 rounded-2xl border border-emerald-500/30 space-y-1.5">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 text-emerald-400 text-xs font-semibold">
                   <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                  <span>End-to-End Encryption (E2EE)</span>
+                  <span>Chat privacy</span>
                 </div>
                 <span className="text-[10px] bg-emerald-500/20 text-emerald-300 font-semibold px-2 py-0.5 rounded-full border border-emerald-500/30">
                   Active
                 </span>
               </div>
               <p className="text-[11px] text-[#8696a0] leading-relaxed">
-                Messages and code are encrypted client-side using <strong>AES-256-GCM</strong>. Only you and the recipient hold the keys. Voice calls are encrypted peer-to-peer with <strong>DTLS-SRTP</strong>.
+                Firebase checks chat membership before allowing access to messages and files. Voice calls use encrypted WebRTC connections.
               </p>
             </div>
 
@@ -2270,7 +2330,7 @@ const ProfileModal = ({
                 <span>Delete Account &amp; Permanent Wipe</span>
               </div>
               <p className="text-[11px] text-[#8696a0]">
-                Permanently deletes your account document <strong className="text-white font-mono">{user.uid}</strong> and signs you out completely.
+                Schedules deletion of your Chat120 ID <strong className="text-white font-mono">{user.uid}</strong> and signs you out completely.
               </p>
 
               {!confirmDeleteAccount ? (
@@ -2289,7 +2349,7 @@ const ProfileModal = ({
                     <span>Permanent wipe confirmation</span>
                   </div>
                   <p className="text-[11px] text-red-300/80 leading-relaxed">
-                    This will delete your user document from Firestore and wipe local storage immediately.
+                    This clears your local session immediately. The server removes your ID and chat data after that.
                   </p>
                   <div className="flex gap-2">
                     <button
@@ -2602,8 +2662,8 @@ const QRScannerModal = ({ onClose, onScan, showNotification }: { onClose: () => 
     } else if (clean.includes('?chatWith=')) {
       const match = clean.match(/[?&]chatWith=([^&]+)/);
       if (match && match[1]) clean = decodeURIComponent(match[1]);
-    } else if (clean.includes('?join=')) {
-      const match = clean.match(/[?&]join=([^&]+)/);
+    } else if (/[?#&]join=/.test(clean)) {
+      const match = clean.match(/[?#&]join=([^&]+)/);
       if (match && match[1]) clean = decodeURIComponent(match[1]);
     } else if (clean.includes('/u/')) {
       const parts = clean.split('/u/');
@@ -2983,6 +3043,9 @@ const GroupInfoModal = ({
 export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [installPrompt, setInstallPrompt] = useState<InstallPrompt | null>(null);
+  const [notificationsEnabled, setNotificationsEnabled] = useState(false);
+  const notificationChatId = useRef(new URLSearchParams(window.location.search).get('chat'));
   const [chatsLoading, setChatsLoading] = useState(true);
   const [isOffline, setIsOffline] = useState(false);
   const [chats, setChats] = useState<Chat[]>([]);
@@ -3037,16 +3100,9 @@ export default function App() {
   const [deleteConfirmMessage, setDeleteConfirmMessage] = useState<Message | null>(null);
   const [showClearChatModal, setShowClearChatModal] = useState(false);
   const [showDisappearingModal, setShowDisappearingModal] = useState(false);
-  const [timeTick, setTimeTick] = useState(Date.now());
   const [isSelectMode, setIsSelectMode] = useState(false);
   const [selectedMessageIds, setSelectedMessageIds] = useState<string[]>([]);
   const [showBatchDeleteModal, setShowBatchDeleteModal] = useState(false);
-
-  // 1-second interval to update timeTick so expiring messages vanish immediately
-  useEffect(() => {
-    const timer = setInterval(() => setTimeTick(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   // User Profile Viewing & Blocking state
   const [contactProfileModalUser, setContactProfileModalUser] = useState<{ uid: string; displayName: string; photoURL?: string } | null>(null);
@@ -3082,11 +3138,87 @@ export default function App() {
   };
 
   const warnIfChatNeedsApproval = (chat: Chat) => {
+    if (chat.archived) {
+      showNotification('This chat is archived. You can still open your saved messages.');
+      return true;
+    }
     if (!needsChatApproval(chat)) return false;
     showNotification(chat.requestReceiverId === user?.uid
       ? 'Accept the request before sending anything.'
       : 'Wait for the recipient to accept the request.');
     return true;
+  };
+
+  useEffect(() => {
+    const rememberPrompt = (event: Event) => {
+      event.preventDefault();
+      setInstallPrompt(event as InstallPrompt);
+    };
+    const installed = () => setInstallPrompt(null);
+    window.addEventListener('beforeinstallprompt', rememberPrompt);
+    window.addEventListener('appinstalled', installed);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', rememberPrompt);
+      window.removeEventListener('appinstalled', installed);
+    };
+  }, []);
+
+  const installApp = installPrompt ? () => {
+    void installPrompt.prompt().catch(error => console.warn('Install prompt unavailable:', error));
+    setInstallPrompt(null);
+  } : undefined;
+
+  useEffect(() => {
+    setNotificationsEnabled(false);
+    if (!user?.uid) return;
+    let mounted = true;
+    void setMessageNotifications(user.uid, true, false).then(enabled => {
+      if (mounted) setNotificationsEnabled(enabled);
+    }).catch(() => {});
+    return () => { mounted = false; };
+  }, [user?.uid]);
+
+  useEffect(() => {
+    const openFromNotification = (id: string) => {
+      const chat = chats.find(entry => entry.id === id && entry.participants.includes(user?.uid ?? ''));
+      if (chat) {
+        setActiveChat(chat);
+        notificationChatId.current = null;
+      }
+    };
+    if (notificationChatId.current) openFromNotification(notificationChatId.current);
+    const listener = (event: MessageEvent) => {
+      if (event.data?.type === 'chat120-open' && typeof event.data.chatId === 'string') openFromNotification(event.data.chatId);
+    };
+    navigator.serviceWorker?.addEventListener('message', listener);
+    return () => navigator.serviceWorker?.removeEventListener('message', listener);
+  }, [chats, user?.uid]);
+
+  const toggleMessageNotifications = async () => {
+    if (!user) return;
+    try {
+      const enabled = await setMessageNotifications(user.uid, !notificationsEnabled);
+      setNotificationsEnabled(enabled);
+      showNotification(enabled ? 'Message notifications are on.'
+        : notificationsEnabled ? 'Message notifications are off.' : 'Allow notifications in Chrome to turn them on.');
+    } catch (error) {
+      showNotification(error instanceof Error ? error.message : 'Could not change message notifications.');
+    }
+  };
+
+  const togglePublicProfile = async () => {
+    if (!user) return;
+    const isPublic = !user.isPublic;
+    try {
+      await updateDoc(doc(db, 'users', user.uid), { isPublic });
+      const updated = { ...user, isPublic };
+      setUser(updated);
+      localStorage.setItem('chat120_user_session', JSON.stringify(updated));
+      localStorage.setItem('chatwave_user_session', JSON.stringify(updated));
+      showNotification(isPublic ? 'Your profile accepts direct messages.' : 'New chats require your approval.');
+    } catch {
+      showNotification('Could not update your profile privacy.');
+    }
   };
   
   // Voice Call state (Voice-only with real WebRTC audio playback)
@@ -3116,39 +3248,43 @@ export default function App() {
       setIsOffline(true);
     }
 
-    // Check stored 120-minute session from localStorage
-    try {
-      const stored = localStorage.getItem('chat120_user_session') || localStorage.getItem('chatwave_user_session');
-      if (stored) {
+    let mounted = true;
+    const restoreSession = async () => {
+      try {
+        const stored = localStorage.getItem('chat120_user_session') || localStorage.getItem('chatwave_user_session');
+        if (!stored) return;
         const parsed = JSON.parse(stored) as UserProfile;
-        setUser(parsed);
-        setAuthLoading(false);
-        if (!parsed.expiresAt || Date.now() < parsed.expiresAt) {
-          // Sync with Firestore in background
-          getDoc(doc(db, 'users', parsed.uid)).then(snap => {
-            if (snap.exists()) {
-              const remote = snap.data() as UserProfile;
-              setUser(prev => prev?.uid === parsed.uid ? { ...prev, ...remote, photoURL: getAvatarUrl(remote.uid, remote.photoURL) } : prev);
-            } else {
-              // The user document was deleted (fresh database reset)
-              localStorage.removeItem('chat120_user_session');
-              localStorage.removeItem('chatwave_user_session');
-              setUser(null);
-            }
-          }).catch(() => {});
+        await auth.authStateReady();
+        const authUser = auth.currentUser;
+        if (!authUser) {
+          wipeAllLocalCredentials();
+          return;
         }
-      } else {
-        setUser(null);
-        setAuthLoading(false);
+        const profile = await getDocFromServer(doc(db, 'users', parsed.uid));
+        const remote = profile.data() as UserProfile | undefined;
+        if (!remote || remote.authUid !== authUser.uid || (remote.expiresAt && remote.expiresAt <= Date.now())) {
+          await signOut(auth);
+          wipeAllLocalCredentials();
+          return;
+        }
+        await setDoc(doc(db, 'accountSessions', authUser.uid), { uid: parsed.uid });
+        const restored = { ...remote, photoURL: getAvatarUrl(remote.uid, remote.photoURL) };
+        if (mounted) setUser(restored);
+      } catch (error) {
+        if ((error as { code?: string }).code === 'permission-denied') {
+          await signOut(auth).catch(() => {});
+          wipeAllLocalCredentials();
+        }
+        if (mounted) showNotification('Could not restore the session. Reopen Chat120 to retry.');
+      } finally {
+        if (mounted) setAuthLoading(false);
       }
-    } catch {
-      setUser(null);
-      setAuthLoading(false);
-    }
+    };
+    void restoreSession();
 
     // Check for join code in URL
     const urlParams = new URLSearchParams(window.location.search);
-    const joinCode = urlParams.get('join');
+    const joinCode = new URLSearchParams(window.location.hash.slice(1)).get('join') || urlParams.get('join');
     if (joinCode) {
       setGroupCode(joinCode);
       setShowGroupModal(true);
@@ -3156,6 +3292,7 @@ export default function App() {
     }
 
     return () => {
+      mounted = false;
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
@@ -3218,8 +3355,11 @@ export default function App() {
       orderBy('createdAt', 'asc')
     );
 
+    let listening = true;
+    let latestSnapshot = 0;
     const unsubscribe = onSnapshot(q, async (snapshot) => {
-      const rawList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Message));
+      const snapshotNumber = ++latestSnapshot;
+      const rawList = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Message));
       const currentChatId = activeChat.id;
       const currentParticipants = activeChat.participants;
 
@@ -3245,6 +3385,7 @@ export default function App() {
         })
       );
 
+      if (!listening || snapshotNumber !== latestSnapshot) return;
       setMessages(msgList);
 
       if (isInitialChatLoadRef.current) {
@@ -3291,7 +3432,10 @@ export default function App() {
       handleFirestoreError(error, OperationType.LIST, `chats/${activeChat.id}/messages`);
     });
 
-    return unsubscribe;
+    return () => {
+      listening = false;
+      unsubscribe();
+    };
   }, [activeChat?.id, activeChatNeedsApproval, user?.uid]);
 
   // Resolve user profiles for DMs so Friend sees Mine name and Mine sees Friend's name
@@ -3316,19 +3460,19 @@ export default function App() {
   }, [chats, user]);
 
   // Resolve the disappearing-message timer for the active chat.
-  // Disappearing Messages duration calculation (respects per-chat setting, falls back to user default, or 1h default)
   const activeChatDisappearingMs = useMemo(() => {
     return getDisappearingDuration(activeChat, user);
   }, [activeChat, user]);
 
   const visibleMessages = useMemo(() => {
-    if (!user || activeChatNeedsApproval) return [];
+    if (!user || !activeChat || activeChatNeedsApproval) return [];
     const now = Date.now();
     const userClearTime = activeChat?.clearedAt?.[user.uid] 
       ? (activeChat.clearedAt[user.uid]?.toMillis ? activeChat.clearedAt[user.uid].toMillis() : new Date(activeChat.clearedAt[user.uid]).getTime())
       : 0;
 
     return messages.filter(m => {
+      if (m.chatId !== activeChat.id) return false;
       // Hidden if deleted for me
       if (m.deletedFor && m.deletedFor.includes(user.uid)) return false;
 
@@ -3347,13 +3491,20 @@ export default function App() {
       // Hidden if before user's clear timestamp
       if (userClearTime && msgTime <= userClearTime) return false;
 
-      // Automatically hide and delete after the user-selected duration (if enabled)
-      if (activeChatDisappearingMs !== null && m.createdAt && (now - msgTime > activeChatDisappearingMs)) {
-        return false;
-      }
       return true;
     });
-  }, [messages, user, activeChat, activeChatNeedsApproval, activeChatDisappearingMs, timeTick]);
+  }, [messages, user, activeChat, activeChatNeedsApproval]);
+
+  const receiptChats = chats.filter(chat => !chat.archived && !needsChatApproval(chat) && chat.participants.length > 1);
+  const receiptActiveChat = activeChat && !activeChat.archived && activeChat.participants.length > 1 && !activeChatNeedsApproval ? activeChat.id : undefined;
+  useChatReceipts(user?.uid, receiptChats.map(chat => chat.id).sort(), receiptActiveChat, visibleMessages.at(-1)?.createdAt);
+
+  const pendingUploads = useMemo(() => {
+    if (!activeChat || activeChatNeedsApproval) return [];
+    const chatId = activeChat.id;
+    const savedIds = new Set(messages.filter(message => message.chatId === chatId).map(message => message.id));
+    return activeUploads.filter(upload => upload.chatId === chatId && !savedIds.has(upload.id));
+  }, [activeChat?.id, activeChatNeedsApproval, activeUploads, messages]);
 
   // Dual-speed message and chunk permanent sweeper across active chat and all user chats
   useEffect(() => {
@@ -3361,13 +3512,13 @@ export default function App() {
 
     // Fast sweeper (every 4s) for the active chat so short burners (30s/1m) disappear and purge immediately
     const sweepActiveChat = async () => {
-      if (!activeChat) return;
+      if (!activeChat || activeChat.archived || needsChatApproval(activeChat)) return;
       const duration = getDisappearingDuration(activeChat, user);
       if (duration === null) return; // Off
 
       const now = Date.now();
       const expiredMsgs = messages.filter(m => {
-        if (!m.createdAt) return false;
+        if (!m.createdAt || m.chatId !== activeChat.id || m.senderId !== user.uid) return false;
         const msgTime = m.createdAt?.toMillis ? m.createdAt.toMillis() : (m.createdAt?.toDate ? m.createdAt.toDate().getTime() : new Date(m.createdAt).getTime());
         return (now - msgTime > duration);
       });
@@ -3387,11 +3538,12 @@ export default function App() {
       if (!chats || chats.length === 0) return;
       const now = Date.now();
       for (const chat of chats) {
+        if (chat.archived || needsChatApproval(chat)) continue;
         const duration = getDisappearingDuration(chat, user);
         if (duration === null) continue; // Off
 
         try {
-          const msgsSnap = await getDocs(collection(db, 'chats', chat.id, 'messages'));
+          const msgsSnap = await getDocs(query(collection(db, 'chats', chat.id, 'messages'), where('senderId', '==', user.uid)));
           for (const mDoc of msgsSnap.docs) {
             const mData = mDoc.data();
             if (!mData.createdAt) continue;
@@ -3430,6 +3582,17 @@ export default function App() {
     uploadPreviewRequest.current = null;
     setLoadingUploadPreviewId(null);
     setOfficeSpreadsheetData(null);
+    setOfficeTextData(null);
+    setOfficeDocDetails(null);
+    setLightboxImage(null);
+    setFullscreenCodeData(null);
+    callStatusUnsubRef.current?.();
+    callStatusUnsubRef.current = null;
+    stream?.getTracks().forEach(track => track.stop());
+    setStream(null);
+    setActiveCall(null);
+    setActiveGroupCall(null);
+    setIncomingCall(null);
     setShowProfileModal(false);
     setShowDeleteAccountConfirm(false);
   };
@@ -3444,55 +3607,9 @@ export default function App() {
       uploads.forEach(task => task.cancel());
       await Promise.all(uploads.map(task => task.done));
 
-      // The chat subscription may still be loading when an expired session is reopened.
-      const chatSnap = await getDocsFromServer(query(
-        collection(db, 'chats'),
-        where('participants', 'array-contains', targetUid)
-      ));
-      for (const chatDoc of chatSnap.docs) {
-        const chat = chatDoc.data() as Chat;
-        const remainingParticipants = chat.participants.filter(p => p !== targetUid);
-        const removeChat = chat.type === 'dm' || remainingParticipants.length === 0;
-        const messagesRef = collection(chatDoc.ref, 'messages');
-        const messagesSnap = await getDocsFromServer(removeChat
-          ? messagesRef
-          : query(messagesRef, where('senderId', '==', targetUid)));
-        if (!removeChat && (!messagesSnap.empty || chat.createdBy === targetUid)) {
-          await updateDoc(chatDoc.ref, { lastMessage: deleteField() });
-        }
-        for (const message of messagesSnap.docs) {
-          await purgeMessageWithChunks(chatDoc.id, message.id, message.data().isChunked);
-        }
-
-        if (removeChat) {
-          await deleteDoc(chatDoc.ref);
-        } else {
-          await updateDoc(chatDoc.ref, {
-            participants: arrayRemove(targetUid),
-            ...(chat.createdBy === targetUid && { createdBy: remainingParticipants[0] }),
-            ...(chat.participantsDetails?.[targetUid] && { [`participantsDetails.${targetUid}`]: deleteField() }),
-            ...(chat.clearedAt?.[targetUid] !== undefined && { [`clearedAt.${targetUid}`]: deleteField() }),
-          });
-        }
-      }
-
-      const calls = await Promise.all(['callerId', 'receiverId'].map(field =>
-        getDocsFromServer(query(collection(db, 'calls'), where(field, '==', targetUid)))
-      ));
-      for (const snapshot of calls) {
-        for (const call of snapshot.docs) await deleteDoc(call.ref);
-      }
-      await deleteDoc(doc(db, 'users', targetUid));
-
-      try {
-        if (auth.currentUser?.uid === targetUid) {
-          await auth.currentUser.delete().catch(() => signOut(auth));
-        } else {
-          await signOut(auth);
-        }
-      } catch (error) {
-        console.warn('Could not sign out after deleting session:', error);
-      }
+      // The server removes the profile and related records after the requested deadline.
+      await updateDoc(doc(db, 'users', targetUid), { expiresAt: 1 });
+      await signOut(auth).catch(error => console.warn('Could not sign out:', error));
 
       clearLocalSession();
       return true;
@@ -3532,7 +3649,7 @@ export default function App() {
     checkExpiry();
     const timer = setInterval(checkExpiry, 1000);
     return () => clearInterval(timer);
-  }, [user, activeUploads]);
+  }, [user, activeUploads, stream]);
 
   // Adjust account auto-delete lifetime or turn it off
   const handleUpdateExpiry = async (newDurationMs: number | null) => {
@@ -3542,19 +3659,21 @@ export default function App() {
     try {
       await updateDoc(doc(db, 'users', user.uid), {
         expiresAt: newExpiresAt,
-        autoDeleteDuration: newDurationMs
+        autoDeleteDuration: newDurationMs,
+        isTemporary: newDurationMs !== null,
       });
       const updatedUser: UserProfile = {
         ...user,
         expiresAt: newExpiresAt,
-        autoDeleteDuration: newDurationMs
+        autoDeleteDuration: newDurationMs,
+        isTemporary: newDurationMs !== null,
       };
       setUser(updatedUser);
       localStorage.setItem('chatwave_user_session', JSON.stringify(updatedUser));
       localStorage.setItem('chat120_user_session', JSON.stringify(updatedUser));
       if (newDurationMs === null) {
         setSessionRemainingSeconds(null);
-        showNotification('Auto-delete turned OFF. Account will be kept.');
+        showNotification('Permanent profile enabled. Your ID, messages, and files will be kept.');
       } else {
         const remaining = Math.max(0, Math.floor(newDurationMs / 1000));
         setSessionRemainingSeconds(remaining);
@@ -3590,7 +3709,8 @@ export default function App() {
 
   // Update per-chat disappearing messages duration
   const handleUpdateChatDisappearingTimer = async (durationMs: number | null) => {
-    if (!activeChat || !user) return;
+    if (!activeChat || !user || needsChatApproval(activeChat) ||
+      (activeChat.type === 'group' && activeChat.createdBy !== user.uid)) return;
     try {
       await updateDoc(doc(db, 'chats', activeChat.id), {
         disappearingDuration: durationMs
@@ -3633,7 +3753,7 @@ export default function App() {
   const handleDeleteAccount = async () => {
     if (!user) return;
     if (await purgeAllUserData(user)) {
-      showNotification('Account and associated chat data deleted.');
+      showNotification('Account deletion requested. Chat120 will remove the data automatically.');
     } else {
       showNotification('Could not finish deleting the account. Check your connection and retry.');
     }
@@ -3714,7 +3834,7 @@ export default function App() {
     if (!user) return;
     try {
       // Check existing in-memory chats for self-chat
-      const existing = chats.find(c => c.type === 'dm' && c.participants.length === 1 && c.participants[0] === user.uid);
+      const existing = chats.find(c => c.type === 'dm' && !c.archived && c.participants.length === 1 && c.participants[0] === user.uid);
       if (existing) {
         setActiveChat(existing);
         setSearchQuery('');
@@ -3731,7 +3851,7 @@ export default function App() {
       const snap = await getDocs(q);
       const foundDoc = snap.docs.find(d => {
         const c = d.data() as Chat;
-        return c.participants && c.participants.length === 1 && c.participants[0] === user.uid;
+        return !c.archived && c.participants && c.participants.length === 1 && c.participants[0] === user.uid;
       });
 
       if (foundDoc) {
@@ -3790,19 +3910,33 @@ export default function App() {
     }
 
     try {
-      const openChat = (chat: Chat) => {
+      const openChat = async (chat: Chat) => {
+        if (targetUser.isPublic && chat.requestStatus === 'pending' && chat.requestSenderId === user.uid) {
+          try {
+            await updateDoc(doc(db, 'chats', chat.id), { requestStatus: 'accepted', acceptedAt: serverTimestamp() });
+            chat = { ...chat, requestStatus: 'accepted', acceptedAt: Timestamp.now() };
+          } catch (error) {
+            if ((error as { code?: string }).code !== 'permission-denied') throw error;
+          }
+        }
         setActiveChat(chat);
         setSearchQuery('');
         setShowFindPeopleModal(false);
       };
       const existing = chats.find(c => c.type === 'dm' && c.participants.includes(targetUser.uid));
-      if (existing) return openChat(existing);
+      if (existing) {
+        await openChat(existing);
+        return;
+      }
 
       const snapshot = await getDocs(query(
         collection(db, 'chats'), where('type', '==', 'dm'), where('participants', 'array-contains', user.uid)
       ));
       const found = snapshot.docs.find(entry => (entry.data() as Chat).participants.includes(targetUser.uid));
-      if (found) return openChat({ ...found.data(), id: found.id } as Chat);
+      if (found) {
+        await openChat({ ...found.data(), id: found.id } as Chat);
+        return;
+      }
 
       await auth.authStateReady();
       if (!user.authUid || auth.currentUser?.uid !== user.authUid || !targetUser.authUid) {
@@ -3829,11 +3963,17 @@ export default function App() {
       const result = await runTransaction(db, async transaction => {
         const current = await transaction.get(chatRef);
         if (current.exists()) return { chat: { ...current.data(), id: chatRef.id } as Chat, sent: false };
-        transaction.set(chatRef, { ...request, createdAt: serverTimestamp(), lastMessageAt: serverTimestamp() });
-        return { chat: request, sent: true };
+        const profile = await transaction.get(doc(db, 'users', targetUser.uid));
+        const publicChat = profile.get('isPublic') === true;
+        const newChat: Chat = publicChat ? { ...request, requestStatus: 'accepted', acceptedAt: Timestamp.now(), lastMessage: 'Chat opened' } : request;
+        transaction.set(chatRef, {
+          ...newChat, createdAt: serverTimestamp(), lastMessageAt: serverTimestamp(),
+          ...(publicChat && { acceptedAt: serverTimestamp() }),
+        });
+        return { chat: newChat, sent: true };
       });
-      openChat(result.chat);
-      if (result.sent) showNotification('Chat request sent to ' + targetUser.displayName + '.');
+      await openChat(result.chat);
+      if (result.sent && result.chat.requestStatus === 'pending') showNotification('Chat request sent to ' + targetUser.displayName + '.');
     } catch (error) {
       console.error('Could not open direct chat:', error);
       showNotification('Could not open the chat request.');
@@ -3882,7 +4022,7 @@ export default function App() {
   const handleCancelChatRequest = (chatId: string) => respondToChatRequest(chatId, 'cancel');
 
   const handleAddMemberToGroup = async (targetUser: UserProfile) => {
-    if (!activeChat || !user) return;
+    if (!activeChat || !user || activeChat.createdBy !== user.uid) return;
     try {
       const updatedParticipants = Array.from(new Set([...activeChat.participants, targetUser.uid]));
       const updatedDetails = {
@@ -4102,6 +4242,8 @@ export default function App() {
         audioUrl: null,
         code: null,
         codeTitle: null,
+        textContent: null,
+        thumbnailUrl: null,
       });
       if ((msg as any).isChunked) {
         const chunksSnap = await getDocs(collection(db, 'chats', activeChat.id, 'messages', msg.id, 'chunks'));
@@ -4151,6 +4293,8 @@ export default function App() {
           audioUrl: null,
           code: null,
           codeTitle: null,
+        textContent: null,
+        thumbnailUrl: null,
         });
         if ((m as any).isChunked) {
           const chunksSnap = await getDocs(collection(db, 'chats', activeChat.id, 'messages', m.id, 'chunks'));
@@ -4233,26 +4377,6 @@ export default function App() {
       showNotification('Chat history cleared for you');
     } catch (err) {
       console.error('Failed to clear chat for me', err);
-      showNotification('Failed to clear chat');
-    }
-  };
-
-  const handleClearChatForEveryone = async () => {
-    if (!activeChat) return;
-    setShowClearChatModal(false);
-    try {
-      const q = query(collection(db, 'chats', activeChat.id, 'messages'));
-      const snap = await getDocs(q);
-      for (const mDoc of snap.docs) {
-        await purgeMessageWithChunks(activeChat.id, mDoc.id, mDoc.data()?.isChunked);
-      }
-      await updateDoc(doc(db, 'chats', activeChat.id), {
-        lastMessage: 'Messages cleared',
-        lastMessageAt: serverTimestamp(),
-      });
-      showNotification('Chat history cleared for everyone');
-    } catch (err) {
-      console.error('Failed to clear chat for everyone', err);
       showNotification('Failed to clear chat');
     }
   };
@@ -4752,7 +4876,8 @@ export default function App() {
   const handleCreateGroup = async () => {
     if (!newGroupName.trim() || !user) return;
 
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const chatRef = doc(collection(db, 'chats'));
+    const code = makeGroupInvite(chatRef.id);
     const allParticipants = Array.from(new Set([user.uid, ...selectedGroupMemberUids]));
 
     const participantsDetails: Record<string, { displayName: string; photoURL?: string }> = {
@@ -4768,7 +4893,7 @@ export default function App() {
     });
     
     try {
-      const chatRef = await addDoc(collection(db, 'chats'), {
+      await setDoc(chatRef, {
         name: newGroupName,
         type: 'group',
         participants: allParticipants,
@@ -4801,69 +4926,45 @@ export default function App() {
     }
   };
 
-  const handleJoinGroup = async () => {
-    if (!groupCode.trim() || !user) return;
-
+  const joinGroupWithInvite = async (code: string) => {
+    if (!user) return;
+    const chatId = groupInviteChatId(code);
+    if (!chatId) {
+      showNotification('Enter a current group invite link or code.');
+      return;
+    }
     try {
-      // Must include type: 'group' to match security rules for non-participants
-      const q = query(
-        collection(db, 'chats'), 
-        where('type', '==', 'group'),
-        where('groupCode', '==', groupCode), 
-        limit(1)
-      );
-      const snapshot = await getDocs(q);
-
-      if (snapshot.empty) {
-        showNotification('Invalid group code');
-        return;
+      const chatRef = doc(db, 'chats', chatId);
+      const existing = chats.find(chat => chat.id === chatId);
+      if (existing) {
+        setActiveChat(existing);
+      } else {
+        await updateDoc(chatRef, {
+          participants: arrayUnion(user.uid),
+          lastJoinCode: code,
+          lastJoinAt: serverTimestamp(),
+        });
+        const joined = await getDocFromServer(chatRef);
+        setActiveChat({ ...joined.data(), id: chatId } as Chat);
+        showNotification('Joined group.');
       }
-
-      const chatDoc = snapshot.docs[0];
-      const chatData = chatDoc.data() as Chat;
-
-      if (chatData.participants.includes(user.uid)) {
-        showNotification('You are already in this group');
-        setActiveChat({ id: chatDoc.id, ...chatData });
-        setShowGroupModal(false);
-        return;
-      }
-
-      await updateDoc(doc(db, 'chats', chatDoc.id), {
-        participants: [...chatData.participants, user.uid]
-      });
-
-      setActiveChat({ id: chatDoc.id, ...chatData, participants: [...chatData.participants, user.uid] });
       setShowGroupModal(false);
       setGroupCode('');
     } catch (error) {
-      console.error('Failed to join group', error);
-      handleFirestoreError(error, OperationType.UPDATE, 'chats');
-      showNotification('Failed to join group. Please check your permissions or the group code.');
+      console.error('Could not join group:', error);
+      showNotification('Could not join. Ask for a current group invite.');
     }
   };
+
+  const handleJoinGroup = () => joinGroupWithInvite(normalizeGroupInvite(groupCode));
 
   const handleScanQR = async (scannedUid: string) => {
     if (!user) return;
     setShowScanner(false);
 
-    // If scanned UID matches group code pattern
-    try {
-      const groupQ = query(collection(db, 'chats'), where('type', '==', 'group'), where('groupCode', '==', scannedUid));
-      const groupSnap = await getDocs(groupQ);
-      if (!groupSnap.empty) {
-        const targetGroup = groupSnap.docs[0];
-        const groupData = targetGroup.data() as Chat;
-        if (!groupData.participants.includes(user.uid)) {
-          const updated = [...groupData.participants, user.uid];
-          await updateDoc(doc(db, 'chats', targetGroup.id), { participants: updated });
-          showNotification(`Joined group "${groupData.name}"!`);
-        }
-        setActiveChat({ id: targetGroup.id, ...groupData, participants: Array.from(new Set([...groupData.participants, user.uid])) });
-        return;
-      }
-    } catch (err) {
-      console.warn('Group check skipped', err);
+    if (groupInviteChatId(scannedUid)) {
+      await joinGroupWithInvite(scannedUid);
+      return;
     }
 
     if (scannedUid === user.uid) {
@@ -4885,7 +4986,7 @@ export default function App() {
   };
 
   const startVoiceCall = async () => {
-    if (!activeChat || !user) return;
+    if (!activeChat || !user || activeChat.archived) return;
     const isGroup = activeChat.type === 'group';
     const otherUid = activeChat.participants.find(p => p !== user.uid);
 
@@ -5070,23 +5171,52 @@ export default function App() {
     setMessages([]);
   };
 
-  const handleCopyGroupInvite = () => {
-    if (!activeChat) return;
-    const inviteLink = activeChat.groupCode 
-      ? `${window.location.origin}/?join=${activeChat.groupCode}` 
-      : window.location.href;
-    navigator.clipboard.writeText(inviteLink).then(() => {
-      showNotification('Group invite link copied to clipboard!');
-    }).catch(() => {
-      showNotification(`Group Code: ${activeChat.groupCode}`);
-    });
+  const getShareableGroupCode = async () => {
+    if (!activeChat || !user || activeChat.type !== 'group') return;
+    if (activeChat.groupCode && groupInviteChatId(activeChat.groupCode) === activeChat.id) {
+      return activeChat.groupCode;
+    }
+    if (activeChat.createdBy !== user.uid) {
+      showNotification('Ask the group owner to create a new invite.');
+      return;
+    }
+    const code = makeGroupInvite(activeChat.id);
+    await updateDoc(doc(db, 'chats', activeChat.id), { groupCode: code });
+    return code;
+  };
+
+  const handleCopyGroupInvite = async () => {
+    try {
+      const code = await getShareableGroupCode();
+      if (!code) return;
+      await navigator.clipboard.writeText(window.location.origin + '/#join=' + code);
+      showNotification('Group invite link copied.');
+    } catch {
+      showNotification('Could not copy the group invite.');
+    }
+  };
+
+  const handleShowGroupInviteQr = async () => {
+    try {
+      const code = await getShareableGroupCode();
+      if (code) setShowQR(code);
+    } catch {
+      showNotification('Could not open the group invite.');
+    }
   };
 
   const handleLeaveGroup = async () => {
     if (!activeChat || !user || activeChat.type !== 'group') return;
     try {
       const updated = activeChat.participants.filter(p => p !== user.uid);
-      await updateDoc(doc(db, 'chats', activeChat.id), { participants: updated });
+      if (!updated.length) {
+        showNotification('This group needs at least one member. It will be removed when your ID expires.');
+        return;
+      }
+      await updateDoc(doc(db, 'chats', activeChat.id), {
+        participants: arrayRemove(user.uid),
+        ...(activeChat.createdBy === user.uid && { createdBy: updated[0] }),
+      });
       setActiveChat(null);
       setShowGroupInfo(false);
       showNotification(`Left group "${activeChat.name}"`);
@@ -5302,7 +5432,7 @@ export default function App() {
   }
 
   if (!user) {
-    return <NameEntryScreen onJoin={(newUser) => setUser(newUser)} />;
+    return <NameEntryScreen onJoin={(newUser) => setUser(newUser)} onInstall={installApp} />;
   }
 
   return (
@@ -5800,11 +5930,12 @@ export default function App() {
                               ? 'Pending request • Tap to accept' 
                               : isRequestSender 
                               ? 'Request sent • Waiting for approval' 
-                              : 'online • encrypted'}
+                              : 'online'}
                           </span>
                         </p>
                         <button
                           type="button"
+                          disabled={isChatPending || (activeChat.type === 'group' && activeChat.createdBy !== user.uid)}
                           onClick={(e) => { e.stopPropagation(); setShowDisappearingModal(true); }}
                           className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] bg-[#00a884]/15 hover:bg-[#00a884]/25 text-[#00a884] border border-[#00a884]/30 transition shrink-0"
                           title="Change disappearing messages timer"
@@ -5824,7 +5955,7 @@ export default function App() {
                     <button 
                       onClick={startVoiceCall} 
                       title={isBlockedByMe ? "Cannot call a blocked contact" : isChatPending ? "Voice calls available once request is accepted" : "Start voice call"} 
-                      disabled={isBlockedByMe || isChatPending}
+                      disabled={isBlockedByMe || isChatPending || activeChat.archived}
                       className={cn(
                         "p-2 sm:p-2.5 rounded-full min-w-[36px] min-h-[36px] flex items-center justify-center transition",
                         (isBlockedByMe || isChatPending) ? "opacity-30 cursor-not-allowed" : "hover:text-[#00a884] hover:bg-[#3b4a54]/50 text-[#8696a0]"
@@ -5833,7 +5964,7 @@ export default function App() {
                       <Phone className="w-5 h-5" />
                     </button>
                     <button 
-                      onClick={() => setShowQR(activeChat.groupCode || activeChat.id)} 
+                      onClick={() => void handleShowGroupInviteQr()}
                       title="Chat QR" 
                       className="hover:text-[#e9edef] p-2 sm:p-2.5 hover:bg-[#3b4a54]/50 rounded-full min-w-[36px] min-h-[36px] flex items-center justify-center transition"
                     >
@@ -5873,6 +6004,7 @@ export default function App() {
 
                           {/* Disappearing messages timer action */}
                           <button 
+                            disabled={isChatPending || (activeChat.type === 'group' && activeChat.createdBy !== user.uid)}
                             onClick={() => { setShowDisappearingModal(true); setShowChatMenu(false); }}
                             className="w-full px-4 py-2.5 text-left text-[#e9edef] hover:bg-[#111b21] flex items-center gap-2.5 transition"
                           >
@@ -5906,7 +6038,7 @@ export default function App() {
                           )}
 
                           <button 
-                            onClick={() => { setShowQR(activeChat.groupCode || activeChat.id); setShowChatMenu(false); }}
+                            onClick={() => { void handleShowGroupInviteQr(); setShowChatMenu(false); }}
                             className="w-full px-4 py-2.5 text-left text-[#e9edef] hover:bg-[#111b21] flex items-center gap-2.5 transition"
                           >
                             <QrCode className="w-4 h-4 text-[#00a884]" />
@@ -6030,7 +6162,7 @@ export default function App() {
                         </div>
                         <h3 className="text-lg font-bold text-[#e9edef] mb-1">{headerDisplayName} wants to chat!</h3>
                         <p className="text-xs text-[#8696a0] leading-relaxed mb-5">
-                          Accept this chat request to exchange end-to-end encrypted messages, voice notes, code snippets, and voice calls.
+                          Accept this chat request to exchange messages, voice notes, code snippets, and voice calls.
                         </p>
                         <div className="flex items-center gap-2.5 w-full justify-center">
                           <button
@@ -6114,6 +6246,7 @@ export default function App() {
                       <MessageBubble 
                         message={msg} 
                         isOwn={msg.senderId === user.uid} 
+                        receipt={receiptStatus(msg.createdAt, activeChat.participants.filter(uid => uid !== user.uid), activeChat.deliveredThrough, activeChat.readThrough)}
                         onImageClick={(url) => setLightboxImage(url)}
                         onOpenFullscreenCode={(codeData) => setFullscreenCodeData(codeData)}
                         onOpenSpreadsheet={(fileName, sheets, downloadUrl) => setOfficeSpreadsheetData({ fileName, sheets, downloadUrl })}
@@ -6138,7 +6271,7 @@ export default function App() {
                 })}
 
                 {/* Active Media Uploads in current chat stream (WhatsApp-style instant optimistic preview with circular progress & cancel) */}
-                {activeUploads.filter(u => u.chatId === activeChat.id).map(uploadItem => (
+                {pendingUploads.map(uploadItem => (
                   <div key={uploadItem.id} className="flex mb-3.5 justify-end">
                     <div className="w-fit max-w-[94%] sm:max-w-[85%] md:max-w-[75%] min-w-0 overflow-hidden break-words p-2 sm:p-2.5 rounded-2xl shadow-md relative bg-[#005c4b] text-[#e9edef] rounded-tr-none">
                       <MessageUploadingMedia 
@@ -6194,6 +6327,8 @@ export default function App() {
               const isRequestReceiver = isChatPending && activeChat.requestReceiverId === user.uid;
               const isRequestSender = isChatPending && activeChat.requestSenderId === user.uid;
               const headerDisplayName = getChatDisplayName(activeChat, user.uid, otherUid ? usersCache[otherUid]?.displayName : undefined);
+
+              if (activeChat.archived) return <p className="bg-[#202c33] p-4 text-sm text-[#8696a0]">Archived chat. Your saved messages and files are still available.</p>;
 
               if (isBlockedByMe && otherUid) {
                 return (
@@ -6285,13 +6420,6 @@ export default function App() {
 
               return (
                 <div className="bg-[#202c33] p-2.5 sm:p-3 flex flex-col gap-2 relative border-t border-[#2e3b43]/50 shrink-0 sticky bottom-0 z-30 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
-                  {/* WhatsApp-Style Upload Preview & Progress Tray */}
-                  <ComposerUploadTray 
-                    uploads={activeUploads.filter(u => u.chatId === activeChat.id)}
-                    onCancel={handleCancelUpload}
-                    onRetry={handleRetryUpload}
-                  />
-
                   {/* Quick Emoji Tray */}
                   <AnimatePresence>
                     {showEmojiTray && (
@@ -6553,7 +6681,7 @@ export default function App() {
               Chat 120 Secure Messaging
             </h2>
             <p className="text-[#8696a0] text-xs sm:text-sm leading-relaxed mb-5 max-w-md">
-              Encrypted messaging with peer-to-peer WebRTC voice calling, automatic 120-minute self-destructing messages, 100MB file uploads, and full developer code sharing.
+              Private chats with peer-to-peer WebRTC voice calling, automatic 120-minute self-destructing messages, 100MB file uploads, and full developer code sharing.
             </p>
 
             {/* Feature Highlight Cards */}
@@ -6626,7 +6754,7 @@ export default function App() {
 
             <div className="mt-5 flex items-center gap-1.5 text-[11px] text-[#8696a0]">
               <span className="w-1.5 h-1.5 rounded-full bg-[#00a884]"></span>
-              <span>🔒 End-to-end encrypted & ephemeral</span>
+              <span>🔒 Member-only chats</span>
             </div>
           </div>
         )}
@@ -6648,6 +6776,10 @@ export default function App() {
             onDeleteAccount={handleDeleteAccount}
             onUpdateExpiry={handleUpdateExpiry}
             onUpdateDisappearingDuration={handleUpdateGlobalDisappearingTimer}
+            onTogglePublic={togglePublicProfile}
+            onToggleNotifications={toggleMessageNotifications}
+            notificationsEnabled={notificationsEnabled}
+            onInstall={installApp}
           />
         )}
       </AnimatePresence>
@@ -6787,7 +6919,7 @@ export default function App() {
             onLeave={handleLeaveGroup} 
             onCopyInvite={handleCopyGroupInvite} 
             showNotification={showNotification} 
-            onAddMember={handleAddMemberToGroup}
+            onAddMember={activeChat.createdBy === user.uid ? handleAddMemberToGroup : undefined}
             activeUsers={activeUsersList}
           />
         )}
@@ -6810,7 +6942,7 @@ export default function App() {
               <div className="flex justify-between items-center mb-4">
                 <div>
                   <h2 className="text-lg font-bold text-[#e9edef]">{isCreatingGroup ? 'Create New Group' : 'Join Group by Code'}</h2>
-                  <p className="text-xs text-[#8696a0]">{isCreatingGroup ? 'Add anyone on Chat 120 by their name' : 'Enter a 6-digit group invite code'}</p>
+                  <p className="text-xs text-[#8696a0]">{isCreatingGroup ? 'Add anyone on Chat 120 by their name' : 'Enter a group invite link or code'}</p>
                 </div>
                 <button onClick={() => { setShowGroupModal(false); setSelectedGroupMemberUids([]); setGroupMemberSearch(''); }} className="text-[#8696a0] hover:text-[#e9edef] p-1"><X className="w-5 h-5" /></button>
               </div>
@@ -6912,15 +7044,15 @@ export default function App() {
                     onClick={() => setIsCreatingGroup(false)} 
                     className="w-full text-[#00a884] text-xs font-medium hover:underline text-center"
                   >
-                    Have a 6-digit code? Join an existing group instead
+                    Have a group invite? Join an existing group instead
                   </button>
                 </div>
               ) : (
                 <div className="space-y-4">
                   <input 
                     type="text" 
-                    placeholder="6-digit code" 
-                    maxLength={6} 
+                    placeholder="Invite link or code"
+                    maxLength={300}
                     className="w-full bg-[#2a3942] border border-[#3b4a54] outline-none text-[#e9edef] rounded-xl px-4 py-3 text-center text-2xl tracking-widest font-mono focus:border-[#00a884]" 
                     value={groupCode} 
                     onChange={(e) => setGroupCode(e.target.value)} 
@@ -6928,7 +7060,7 @@ export default function App() {
                   />
                   <button 
                     onClick={handleJoinGroup} 
-                    disabled={groupCode.trim().length !== 6}
+                    disabled={!groupInviteChatId(normalizeGroupInvite(groupCode))}
                     className="w-full bg-[#00a884] text-white font-bold py-3 rounded-xl hover:bg-[#008f6f] disabled:opacity-50 transition shadow-lg shadow-[#00a884]/20 text-sm"
                   >
                     Join Group
@@ -7250,16 +7382,10 @@ export default function App() {
               </div>
               <h3 className="text-base font-bold text-[#e9edef] mb-1">Clear messages?</h3>
               <p className="text-xs text-[#8696a0] mb-5 leading-relaxed">
-                Clear all chat messages and code history.
+                Hide this chat history from your view.
               </p>
 
               <div className="flex flex-col gap-2">
-                <button
-                  onClick={handleClearChatForEveryone}
-                  className="w-full py-2.5 px-4 bg-red-500 hover:bg-red-600 text-white text-xs font-semibold rounded-xl transition shadow"
-                >
-                  Clear for everyone
-                </button>
                 <button
                   onClick={handleClearChatForMe}
                   className="w-full py-2.5 px-4 bg-[#2a3942] hover:bg-[#3b4a54] text-[#e9edef] text-xs font-semibold rounded-xl transition"

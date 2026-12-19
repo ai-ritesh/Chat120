@@ -9,3 +9,15 @@ firebase deploy --project project-d3d7fc7d-5f32-438f-91e --only functions:chat12
 ```
 
 Deploy the frontend after the function and rules. To verify the live setup, create a disposable session using the five-minute setting, send an attachment, close the browser, and check that its profile and attachment records disappear after the deadline and the next successful run.
+
+The membership rules require Firebase Anonymous sign-in. Deploy the function, rules, and updated frontend in the same release. Existing IDs linked to Firebase Auth are restored by the updated frontend. IDs without a link require a new session. Group owners can replace a six-digit invite by copying the group's invite link or opening its invite QR code.
+
+Run the authorization tests against the local Firestore emulator before deploying the rules.
+
+```powershell
+firebase emulators:exec --only firestore --project demo-chat120-security "node tests/firestore-authorization.mjs"
+```
+
+For Chrome message notifications, generate a Web Push key pair in Firebase Console under Project settings → Cloud Messaging. Set the public key as `VITE_FIREBASE_VAPID_KEY` in the frontend build environment, then deploy `notifyChat120Message` with the updated rules and app. The web app must be served on HTTPS, and each person can opt in under Profile → Data Privacy. Notification alerts contain no message text.
+
+Chrome users can install Chat120 from the app's Install Chat120 button when Chrome offers installation. A permanent profile keeps its messages and files, including in an archived direct chat after a temporary contact expires. Its sign-in is stored in the browser profile that created the ID.

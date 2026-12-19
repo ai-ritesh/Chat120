@@ -1,6 +1,5 @@
-// End-to-End Encryption Service for Chat 120 using Web Crypto API (AES-256-GCM)
-// Messages and sensitive content are encrypted client-side with 256-bit keys
-// before transmission to Firestore. Peer-to-peer voice calls use DTLS-SRTP.
+// Compatibility encoding for stored text and code. Conversation IDs are not secrets.
+// Firestore membership rules provide access control for this format.
 
 class E2EEService {
   private keyCache = new Map<string, CryptoKey>();
@@ -40,25 +39,15 @@ class E2EEService {
    */
   async encrypt(plaintext: string, chatId: string, participants?: string[]): Promise<{ ciphertext: string; iv: string }> {
     if (!plaintext) return { ciphertext: '', iv: '' };
-    try {
-      const key = await this.getConversationKey(chatId, participants);
-      const iv = window.crypto.getRandomValues(new Uint8Array(12));
-      const encoded = new TextEncoder().encode(plaintext);
-
-      const cipherBuffer = await window.crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv },
-        key,
-        encoded
-      );
-
-      const ciphertextBase64 = btoa(String.fromCharCode(...new Uint8Array(cipherBuffer)));
-      const ivBase64 = btoa(String.fromCharCode(...iv));
-
-      return { ciphertext: ciphertextBase64, iv: ivBase64 };
-    } catch (err) {
-      console.warn('E2EE encryption fallback:', err);
-      return { ciphertext: plaintext, iv: '' };
+    const key = await this.getConversationKey(chatId, participants);
+    const iv = window.crypto.getRandomValues(new Uint8Array(12));
+    const encoded = new TextEncoder().encode(plaintext);
+    const ciphertext = new Uint8Array(await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoded));
+    let binary = '';
+    for (let offset = 0; offset < ciphertext.length; offset += 0x8000) {
+      binary += String.fromCharCode(...ciphertext.subarray(offset, offset + 0x8000));
     }
+    return { ciphertext: btoa(binary), iv: btoa(String.fromCharCode(...iv)) };
   }
 
   /**
@@ -79,7 +68,7 @@ class E2EEService {
 
       return new TextDecoder().decode(decrypted);
     } catch (err) {
-      console.warn('E2EE decryption error (displaying as-is):', err);
+      console.warn('Could not decode the stored message:', err);
       return ciphertext;
     }
   }
