@@ -1,3 +1,4 @@
+import { removeAccount } from '../src/lib/removeAccount.ts';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -162,6 +163,47 @@ try {
     assert.deepEqual(owned.docs.map(entry => entry.id), [legacy.uid]);
     await setDoc(doc(legacy.db, 'accountSessions', legacy.authUid), { uid: legacy.uid });
     assert((await getDoc(doc(legacy.db, 'users', legacy.uid))).exists());
+    const manual = client('manual');
+    await createProfile(manual);
+    await updateDoc(doc(manual.db, 'users', manual.uid), { expiresAt: null, displayName: 'Ritesh', isPublic: false });
+    const direct = 'manual-' + suffix;
+    await setDoc(chat(manual, direct), {
+      ...immediate, requestSenderId: manual.uid, participants: [manual.uid, publicUser.uid],
+      participantsDetails: { [manual.uid]: { displayName: 'Ritesh' }, [publicUser.uid]: { displayName: 'Peer' } },
+      name: 'Ritesh & Peer', lastMessage: 'old',
+    });
+    await setDoc(message(manual, direct), { senderId: manual.uid, chatId: direct, isChunked: true });
+    await setDoc(chunk(manual, direct), { index: 0, data: 'YWJj' });
+    await updateDoc(message(manual, direct), { createdAt: serverTimestamp() });
+    const peer = doc(chat(publicUser, direct), 'messages', 'peer');
+    await setDoc(peer, { senderId: publicUser.uid, chatId: direct, createdAt: serverTimestamp() });
+    await deny(deleteDoc(doc(manual.db, 'accountSessions', manual.authUid)));
+    await deny(updateDoc(doc(outsider.db, 'users', manual.uid), { deletingAccount: true }));
+    const old = doc(chat(manual, direct), 'messages', 'old-private');
+    await admin.doc(old.path).set({
+      senderId: manual.uid, chatId: direct,
+      createdAt: new Date(Date.now() - 3 * 3600000),
+    });
+    await updateDoc(doc(manual.db, 'users', manual.uid), { expiresAt: Date.now() + 3600000 });
+    await deny(deleteDoc(old));
+    await deny(deleteDoc(doc(chat(publicUser, direct), 'messages', 'old-private')));
+    const publicToPrivate = doc(publicUser.db, 'users', publicUser.uid);
+    await updateDoc(publicToPrivate, { isPublic: false, expiresAt: null });
+    const contactId = 'toggle-' + suffix;
+    const newChat = { ...immediate, participants: [outsider.uid, publicUser.uid], requestSenderId: outsider.uid };
+    await deny(setDoc(chat(outsider, contactId), newChat));
+    await updateDoc(publicToPrivate, { isPublic: true });
+    await setDoc(chat(outsider, contactId), newChat);
+    await updateDoc(doc(manual.db, 'users', manual.uid), { expiresAt: null });
+    await removeAccount(manual.db, manual.uid, manual.authUid);
+    assert.equal((await admin.doc(chunk(manual, direct).path).get()).exists, false);
+    assert.equal((await admin.doc(message(manual, direct).path).get()).exists, false);
+    assert.deepEqual((await admin.doc('users/' + manual.uid).get()).data(), { uid: manual.uid, expiresAt: 1 });
+    assert(!(await getDoc(doc(manual.db, 'accountSessions', manual.authUid))).exists());
+    assert((await getDoc(peer)).exists());
+    assert(!JSON.stringify((await getDoc(chat(publicUser, direct))).data()).includes('Ritesh'));
+    assert.equal(await createProfile({ ...manual, uid: 'fresh-' + suffix }), 'fresh-' + suffix);
+    await deny(getDoc(chat(manual, direct)));
     const cleanup = await purgeExpiredSessions(admin, { FieldPath, FieldValue, logger: console });
     assert.equal(cleanup.failed, 0);
     assert.equal((await getDoc(chat(publicUser, publicChatId))).get('archived'), true);
@@ -182,7 +224,7 @@ try {
   } finally {
     await admin.terminate();
   }
-  console.log('Passed authorization, public profiles, chat receipts, private push devices, and permanent history retention.');
+  console.log('Passed sign-in, private/public switching, private timers, receipts, manual deletion, clean re-registration and permanent history.');
 } finally {
   await Promise.all(clients.map(async ({ db, app }) => {
     await terminate(db);

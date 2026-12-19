@@ -117,7 +117,8 @@ import {
 } from './components/OfficeFileViewer';
 import { MAX_SPREADSHEET_PREVIEW_BYTES, readSpreadsheetPreview, type SpreadsheetSheetPreview } from './lib/spreadsheetPreview';
 import { Timestamp } from 'firebase/firestore';
-import { hasBackgroundNotifications, isStandaloneApp, setMessageNotifications } from './lib/browserApp';
+import { removeAccount } from './lib/removeAccount';
+import { showBrowserNotification, hasBackgroundNotifications, isStandaloneApp, setMessageNotifications } from './lib/browserApp';
 import { cacheSessionProfile, readCachedSessionId, sessionErrorMessage } from './lib/sessionStorage';
 import { receiptStatus, useChatReceipts } from './lib/receipts';
 import { CheckCheck } from 'lucide-react';
@@ -162,8 +163,8 @@ export const DISAPPEARING_MESSAGE_OPTIONS = [
 
 export const DEFAULT_DISAPPEARING_MS = 2 * 60 * 60 * 1000;
 
-export function getDisappearingDuration(chat?: { disappearingDuration?: number | null } | null, user?: { disappearingDuration?: number | null; expiresAt?: number | null } | null): number | null {
-  if (user && (user.expiresAt === null || user.expiresAt === 0)) return null;
+export function getDisappearingDuration(chat?: { disappearingDuration?: number | null } | null, user?: { isPublic?: boolean; disappearingDuration?: number | null; expiresAt?: number | null } | null): number | null {
+  if (user && (!user.isPublic || user.expiresAt === null || user.expiresAt === 0)) return null;
   if (chat && chat.disappearingDuration !== undefined) {
     return chat.disappearingDuration;
   }
@@ -460,7 +461,7 @@ const formatDatePill = (timestamp: any): string => {
 const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall?: () => void; restoreError?: string }> = ({ onJoin, onInstall, restoreError }) => {
   const [name, setName] = useState('');
   const [selectedAnimal, setSelectedAnimal] = useState('fox');
-  const [autoDeleteOption, setAutoDeleteOption] = useState<string>('2h');
+  const [autoDeleteOption, setAutoDeleteOption] = useState<string>('never');
   const [publicProfile, setPublicProfile] = useState(false);
   const [assignedUid] = useState(() => generateShortUserId());
   const [loading, setLoading] = useState(false);
@@ -610,6 +611,7 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall
             </div>
             <input 
               type="text" 
+              autoComplete="off"
               placeholder="What should we call you? (e.g. Alex)" 
               className="w-full bg-[#202c33] border border-[#3b4a54] outline-none text-[#e9edef] rounded-xl px-3 py-1.5 text-sm focus:border-[#00a884] transition-all placeholder:text-[#8696a0]"
               value={name}
@@ -661,8 +663,11 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall
 
         {/* 120-Minute Auto-Delete Duration Options */}
         <label className="flex items-center justify-between gap-2 px-2 text-xs text-[#e9edef]">
-          Public profile · People can message you directly
-          <input type="checkbox" checked={publicProfile} onChange={event => setPublicProfile(event.target.checked)} />
+          {publicProfile ? 'Public · Anyone can message you' : 'Private · Approve new chats first'}
+          <input type="checkbox" role="switch" aria-label="Public profile" checked={publicProfile} onChange={event => {
+            setPublicProfile(event.target.checked);
+            setAutoDeleteOption(event.target.checked ? '2h' : 'never');
+          }} />
         </label>
         <div className="bg-[#111b21] p-2 rounded-2xl border border-[#3b4a54]/60 space-y-1 shrink-0">
           <div className="flex items-center justify-between">
@@ -700,6 +705,9 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall
           </div>
         </div>
 
+        <p className="px-2 text-[11px] text-[#aebac1]">
+          {autoDeleteOption === 'never' ? 'Your ID and sent messages stay until you delete them.' : 'This temporary ID and its messages expire even if the profile is private.'}
+        </p>
         {/* Ephemeral Guest ID info */}
         <div className="flex items-center justify-between px-1 text-[11px] text-[#8696a0] shrink-0">
           <span>Assigned Ephemeral ID:</span>
@@ -1773,6 +1781,7 @@ const ProfileModal = ({
   const [copiedUid, setCopiedUid] = useState(false);
   const [confirmClearData, setConfirmClearData] = useState(false);
   const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false);
+  const [alertResult, setAlertResult] = useState('');
   const [isActionLoading, setIsActionLoading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -2137,18 +2146,18 @@ const ProfileModal = ({
                   <div>
                     <p className="text-xs font-semibold text-[#e9edef]">Disappearing Messages</p>
                     <p className="text-[10px] text-[#8696a0]">
-                      {user.expiresAt ? 'Your sent messages and media expire on this timer.' : 'Your permanent profile keeps your messages and files.'}
+                      {user.expiresAt && !user.isPublic ? 'Private messages stay until your temporary ID expires.' : user.expiresAt ? 'Your sent messages and media expire on this timer.' : 'Your permanent profile keeps your messages and files.'}
                     </p>
                   </div>
                 </div>
                 <span className="text-xs font-mono font-bold px-2.5 py-1 rounded-lg text-sky-400 bg-sky-500/15">
-                  {!user.expiresAt ? 'Off' : user.disappearingDuration !== undefined
+                  {!user.expiresAt || !user.isPublic ? 'Off' : user.disappearingDuration !== undefined
                     ? (DISAPPEARING_MESSAGE_OPTIONS.find(o => o.ms === user.disappearingDuration)?.label || 'Custom')
                     : '2 Hours (Default)'}
                 </span>
               </div>
 
-              {Boolean(user.expiresAt) && onUpdateDisappearingDuration && (
+              {Boolean(user.expiresAt && user.isPublic) && onUpdateDisappearingDuration && (
                 <div className="pt-2 border-t border-[#3b4a54]/50">
                   <span className="text-[10px] text-[#8696a0] block mb-1.5 font-medium">Global default timer for all chats:</span>
                   <div className="grid grid-cols-3 gap-1.5 text-center">
@@ -2258,12 +2267,25 @@ const ProfileModal = ({
           <div className="flex-1 overflow-y-auto pr-0.5 custom-scrollbar space-y-3 py-1">
             <div className="space-y-2 rounded-2xl bg-[#111b21] p-3 text-sm text-[#e9edef]">
               <label className="flex items-center justify-between gap-3">
-                <span>Public profile <span className="block text-xs text-[#8696a0]">People can message you directly. Pending requests will also open.</span></span>
-                <input type="checkbox" checked={user.isPublic === true} onChange={onTogglePublic} />
+                <span>{user.isPublic ? 'Public' : 'Private'}
+                  <span className="block text-xs text-[#aebac1]">{user.isPublic
+                    ? 'Anyone can message you. Switching to private keeps your ID and sent messages.'
+                    : 'New chats need approval. Switching to public also accepts pending requests.'}</span>
+                </span>
+                <button type="button" role="switch" aria-label="Public profile" aria-checked={!!user.isPublic}
+                  onClick={onTogglePublic} className={cn('shrink-0 w-12 rounded-full p-1', user.isPublic ? 'bg-emerald-500' : 'bg-slate-500')}>
+                  <span className={cn('block h-5 w-5 rounded-full bg-white transition-transform', user.isPublic && 'translate-x-5')} />
+                </button>
               </label>
               <button type="button" onClick={onToggleNotifications} className="block rounded-lg bg-[#202c33] px-3 py-1.5">
                 {notificationsEnabled ? 'Turn off message notifications' : 'Enable message notifications'}
               </button>
+              {notificationsEnabled && <button type="button" className="text-emerald-300" onClick={async () => {
+                const sent = await showBrowserNotification({ title: 'Chat120', body: 'Test notification received.', tag: 'chat120-test' });
+                setAlertResult(sent ? 'Chrome accepted the test. If it is hidden, check system notifications and Do Not Disturb.' : 'Allow notifications in Chrome site settings, then try again.');
+              }}>Test notification</button>}
+              {alertResult && notificationsEnabled && <p role="status" className="text-xs">{alertResult}</p>}
+              {typeof Notification !== 'undefined' && Notification.permission === 'denied' && <p className="text-xs text-amber-300">Chrome blocked alerts. In site settings, allow notifications and reload.</p>}
               {notificationsEnabled && (
                 <p className="text-xs text-[#8696a0]">
                   {hasBackgroundNotifications(user.uid)
@@ -2339,10 +2361,10 @@ const ProfileModal = ({
             <div className="bg-[#111b21] p-3 rounded-2xl border border-red-500/30 space-y-2">
               <div className="flex items-center gap-2 text-red-400 text-xs font-semibold">
                 <Trash2 className="w-4 h-4 text-red-400" />
-                <span>Delete Account &amp; Permanent Wipe</span>
+                <span>Delete Account</span>
               </div>
               <p className="text-[11px] text-[#8696a0]">
-                Schedules deletion of your Chat120 ID <strong className="text-white font-mono">{user.uid}</strong> and signs you out completely.
+                Removes your Chat120 profile <strong className="text-white font-mono">{user.uid}</strong> and signs you out completely.
               </p>
 
               {!confirmDeleteAccount ? (
@@ -2361,7 +2383,7 @@ const ProfileModal = ({
                     <span>Permanent wipe confirmation</span>
                   </div>
                   <p className="text-[11px] text-red-300/80 leading-relaxed">
-                    This clears your local session immediately. The server removes your ID and chat data after that.
+                    Keep this window open while your profile, sent messages and files are removed. Other people’s messages and call records may remain.
                   </p>
                   <div className="flex gap-2">
                     <button
@@ -3058,6 +3080,7 @@ export default function App() {
   const [restoreError, setRestoreError] = useState('');
   const [installPrompt, setInstallPrompt] = useState<InstallPrompt | null>(null);
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
+  const [alertsDismissed, setAlertsDismissed] = useState(false);
   const notificationChatId = useRef(new URLSearchParams(window.location.search).get('chat'));
   const [chatsLoading, setChatsLoading] = useState(true);
   const [isOffline, setIsOffline] = useState(false);
@@ -3187,6 +3210,7 @@ export default function App() {
 
   useEffect(() => {
     setNotificationsEnabled(false);
+    setAlertsDismissed(false);
     if (!user?.uid) return;
     let mounted = true;
     void setMessageNotifications(user.uid, true, false).then(enabled => {
@@ -3222,6 +3246,7 @@ export default function App() {
     try {
       const enabled = await setMessageNotifications(user.uid, !notificationsEnabled);
       setNotificationsEnabled(enabled);
+      setAlertsDismissed(!enabled);
       showNotification(enabled ? (hasBackgroundNotifications(user.uid) ? 'Message notifications are on.' : 'Notifications are on while Chat120 is open.')
         : notificationsEnabled ? 'Message notifications are off.' : 'Allow notifications in Chrome to turn them on.');
     } catch (error) {
@@ -3233,8 +3258,11 @@ export default function App() {
     if (!user) return;
     const isPublic = !user.isPublic;
     try {
-      await updateDoc(doc(db, 'users', user.uid), { isPublic });
-      const updated = { ...user, isPublic };
+      const changes = isPublic ? { isPublic } : {
+        isPublic, expiresAt: null, isTemporary: false, autoDeleteDuration: null, disappearingDuration: null,
+      };
+      await updateDoc(doc(db, 'users', user.uid), changes);
+      const updated = { ...user, ...changes };
       setUser(updated);
       cacheSessionProfile(updated);
       showNotification(isPublic ? 'Your profile accepts direct messages.' : 'New chats require your approval.');
@@ -3559,6 +3587,7 @@ export default function App() {
     activeChatId: receiptActiveChat,
     visibleThrough: visibleMessages.at(-1)?.createdAt,
     notificationsEnabled,
+    onNotificationFailure: () => showNotification('New message. Check notification permissions in Chrome.'),
     blockedUsers: user?.blockedUsers,
     chatLabels: Object.fromEntries(receiptChats.filter(chat => chat.type === 'group').map(chat => [chat.id, chat.name])),
   });
@@ -3639,6 +3668,13 @@ export default function App() {
     }
     wipeAllLocalCredentials();
     setUser(null);
+    setRestoreError('');
+    setUsersCache({});
+    setSearchedUsers([]);
+    setActiveUsersList([]);
+    setSearchQuery('');
+    setNewMessage('');
+    setNotificationsEnabled(false);
     setActiveChat(null);
     setChats([]);
     setMessages([]);
@@ -3661,6 +3697,15 @@ export default function App() {
     setShowDeleteAccountConfirm(false);
   };
 
+  useEffect(() => {
+    if (!user?.authUid) return;
+    return onAuthStateChanged(auth, current => {
+      if (!purgeInProgressRef.current && current?.uid !== user.authUid) {
+        window.location.replace(window.location.pathname);
+      }
+    });
+  }, [user?.authUid]);
+
   const purgeAllUserData = async (targetUser: UserProfile) => {
     if (purgeInProgressRef.current) return false;
     purgeInProgressRef.current = true;
@@ -3671,11 +3716,12 @@ export default function App() {
       uploads.forEach(task => task.cancel());
       await Promise.all(uploads.map(task => task.done));
 
-      // The server removes the profile and related records after the requested deadline.
-      await updateDoc(doc(db, 'users', targetUid), { expiresAt: 1 });
+      if (!targetUser.authUid || auth.currentUser?.uid !== targetUser.authUid) throw new Error('Session changed.');
+      await removeAccount(db, targetUid, targetUser.authUid);
       await signOut(auth).catch(error => console.warn('Could not sign out:', error));
 
       clearLocalSession();
+      window.location.replace(window.location.pathname);
       return true;
     } catch (error) {
       console.error('Could not finish deleting session data:', error);
@@ -3773,7 +3819,7 @@ export default function App() {
 
   // Update per-chat disappearing messages duration
   const handleUpdateChatDisappearingTimer = async (durationMs: number | null) => {
-    if (!activeChat || !user || needsChatApproval(activeChat) ||
+    if (!activeChat || !user?.isPublic || !user.expiresAt || needsChatApproval(activeChat) ||
       (activeChat.type === 'group' && activeChat.createdBy !== user.uid)) return;
     try {
       await updateDoc(doc(db, 'chats', activeChat.id), {
@@ -3816,10 +3862,12 @@ export default function App() {
   // Delete account and permanently wipe user doc, auth, and all data
   const handleDeleteAccount = async () => {
     if (!user) return;
+    if (purgeInProgressRef.current) return;
+    showNotification('Deleting your account. Keep Chat120 open.');
     if (await purgeAllUserData(user)) {
-      showNotification('Account deletion requested. Chat120 will remove the data automatically.');
+      showNotification('Account removed.');
     } else {
-      showNotification('Could not finish deleting the account. Check your connection and retry.');
+      showNotification('Deletion incomplete. Some messages may already be removed. Please retry.');
     }
   };
 
@@ -5537,7 +5585,7 @@ export default function App() {
             <div className="flex flex-col min-w-0">
               <span className="text-[#e9edef] font-semibold text-sm truncate max-w-[170px] leading-tight group-hover:text-[#00a884] transition">{user.displayName}</span>
               <span className="text-[11px] text-[#00a884] font-medium mt-0.5 flex items-center gap-1">
-                <span>Online</span>
+                <span>Online · {user.isPublic ? 'Public' : 'Private'}</span>
               </span>
             </div>
           </motion.button>
@@ -5585,6 +5633,17 @@ export default function App() {
         {isOffline && (
           <div className="bg-amber-600/90 text-white text-xs px-4 py-2 flex items-center justify-between shadow-sm animate-pulse">
             <span>Offline mode &mdash; checking connection...</span>
+          </div>
+        )}
+
+        {!alertsDismissed && !notificationsEnabled && typeof Notification !== 'undefined' && (
+          <div className="flex items-center gap-2 bg-[#153536] px-4 py-2 text-xs text-emerald-100">
+            {Notification.permission === 'denied' ?
+              <span>Allow notifications in Chrome site settings, then reload Chat120.</span> :
+              <button type="button" className="text-left underline" onClick={toggleMessageNotifications}>
+                Enable message alerts for this ID
+              </button>}
+            <button type="button" aria-label="Dismiss notification reminder" className="ml-auto p-1" onClick={() => setAlertsDismissed(true)}>✕</button>
           </div>
         )}
 
@@ -6000,7 +6059,7 @@ export default function App() {
                         </p>
                         <button
                           type="button"
-                          disabled={isChatPending || (activeChat.type === 'group' && activeChat.createdBy !== user.uid)}
+                          disabled={!user.isPublic || !user.expiresAt || isChatPending || (activeChat.type === 'group' && activeChat.createdBy !== user.uid)}
                           onClick={(e) => { e.stopPropagation(); setShowDisappearingModal(true); }}
                           className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] bg-[#00a884]/15 hover:bg-[#00a884]/25 text-[#00a884] border border-[#00a884]/30 transition shrink-0"
                           title="Change disappearing messages timer"
@@ -6069,7 +6128,7 @@ export default function App() {
 
                           {/* Disappearing messages timer action */}
                           <button 
-                            disabled={isChatPending || (activeChat.type === 'group' && activeChat.createdBy !== user.uid)}
+                            disabled={!user.isPublic || !user.expiresAt || isChatPending || (activeChat.type === 'group' && activeChat.createdBy !== user.uid)}
                             onClick={() => { setShowDisappearingModal(true); setShowChatMenu(false); }}
                             className="w-full px-4 py-2.5 text-left text-[#e9edef] hover:bg-[#111b21] flex items-center gap-2.5 transition"
                           >
@@ -6939,9 +6998,9 @@ export default function App() {
               <div className="w-12 h-12 rounded-full bg-red-500/20 text-red-400 flex items-center justify-center mx-auto">
                 <Trash2 className="w-6 h-6" />
               </div>
-              <h3 className="text-base font-bold text-[#e9edef]">Delete Account &amp; Permanent Wipe?</h3>
+              <h3 className="text-base font-bold text-[#e9edef]">Delete Account?</h3>
               <p className="text-xs text-[#8696a0] leading-relaxed">
-                Your ID <strong className="text-white font-mono">{user.uid}</strong>, private conversations, messages, media chunks, and active calls will be permanently wiped from the database and your device. Zero trace will remain.
+                Your ID <strong className="text-white font-mono">{user.uid}</strong> will be disabled. Keep this window open while your profile, sent messages and files are removed. Other people’s messages and call records may remain.
               </p>
               <div className="flex flex-col gap-2 pt-1">
                 <button
@@ -6949,7 +7008,7 @@ export default function App() {
                   onClick={handleDeleteAccount}
                   className="w-full py-2.5 px-4 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-xl transition shadow"
                 >
-                  Yes, Wipe Everything Now
+                  Delete my account
                 </button>
                 <button
                   type="button"

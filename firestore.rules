@@ -34,6 +34,8 @@ service cloud.firestore {
 
     match /accountSessions/{authUid} {
       allow get: if request.auth != null && request.auth.uid == authUid;
+      allow delete: if signedSession() && request.auth.uid == authUid &&
+        getAfter(profilePath(currentUid())).data.expiresAt == 1;
       allow create, update: if request.auth != null && request.auth.uid == authUid &&
         request.resource.data.keys().hasOnly(['uid']) && request.resource.data.uid is string &&
         ownsProfile(getAfter(profilePath(request.resource.data.uid)).data) &&
@@ -49,6 +51,11 @@ service cloud.firestore {
       allow create: if ownsProfile(request.resource.data) && request.resource.data.uid == uid &&
         getAfter(sessionPath()).data.uid == uid && activeProfile(request.resource.data) &&
         !('retentionLocked' in request.resource.data);
+      allow update: if signedSession() && currentUid() == uid && ownsProfile(resource.data) &&
+        resource.data.get('deletingAccount', false) == true &&
+        request.resource.data.keys().hasOnly(['uid', 'expiresAt']) &&
+        request.resource.data.uid == uid && request.resource.data.expiresAt == 1 &&
+        !existsAfter(sessionPath());
       allow update: if signedSession() && currentUid() == uid && ownsProfile(resource.data) &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['uid', 'authUid', 'createdAt', 'createdAtMs', 'retentionLocked']);
     }
@@ -131,6 +138,22 @@ service cloud.firestore {
       );
     }
 
+    function removesOwnEntry(before, after, field, uid) {
+      return before.get(field, {}).diff(after.get(field, {})).affectedKeys().hasOnly([uid]) &&
+        !(uid in after.get(field, {}));
+    }
+
+    function scrubAccount(before, after, changed, uid) {
+      return changed.hasOnly(['name', 'lastMessage', 'participantsDetails', 'clearedAt', 'readThrough', 'deliveredThrough']) &&
+        get(profilePath(uid)).data.get('deletingAccount', false) == true &&
+        (!changed.hasAny(['name']) || (before.type == 'dm' && after.name == 'Deleted account')) &&
+        !('lastMessage' in after) &&
+        removesOwnEntry(before, after, 'participantsDetails', uid) &&
+        removesOwnEntry(before, after, 'clearedAt', uid) &&
+        removesOwnEntry(before, after, 'readThrough', uid) &&
+        removesOwnEntry(before, after, 'deliveredThrough', uid);
+    }
+
     function editChat(before, after, chatId) {
       let changed = after.diff(before).affectedKeys();
       let uid = currentUid();
@@ -138,6 +161,7 @@ service cloud.firestore {
         !(uid in before.participants)
         ? joinGroup(before, after, changed, chatId, uid)
         : (
+          scrubAccount(before, after, changed, uid) ||
           (changed.hasOnly(['clearedAt']) &&
             after.get('clearedAt', {}).diff(before.get('clearedAt', {})).affectedKeys().hasOnly([uid])) ||
           (before.type == 'dm' && changed.hasOnly(['blockedBy']) &&
@@ -192,7 +216,8 @@ service cloud.firestore {
       let chat = chatData(chatId);
       let created = message.get('createdAt', null);
       return isMember(chat) && approvedChat(chat) &&
-        ((message.senderId == currentUid() && (created == null || message.get('deletedForEveryone', false))) ||
+        ((message.senderId == currentUid() && (created == null || message.get('deletedForEveryone', false) ||
+          get(profilePath(currentUid())).data.get('deletingAccount', false) == true)) ||
           (created is timestamp && messageTimerElapsed(chat, message.senderId, created)));
     }
 
@@ -200,7 +225,7 @@ service cloud.firestore {
       let profile = get(profilePath(senderId)).data;
       let expiresAt = profile.get('expiresAt', null);
       let lifetimeMs = chat.get('disappearingDuration', profile.get('disappearingDuration', 7200000));
-      return expiresAt is number && expiresAt > 0 && lifetimeMs is number && lifetimeMs >= 30000 &&
+      return profile.get('isPublic', false) == true && expiresAt is number && expiresAt > 0 && lifetimeMs is number && lifetimeMs >= 30000 &&
         created.toMillis() + lifetimeMs <= request.time.toMillis();
     }
 

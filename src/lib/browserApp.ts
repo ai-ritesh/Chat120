@@ -133,7 +133,7 @@ export async function showBrowserNotification({
   tag?: string;
 }) {
   if (typeof window === 'undefined' || !('Notification' in window) || Notification.permission !== 'granted') {
-    return;
+    return false;
   }
   const notificationTag = tag || `chat120-${chatId || 'alert'}`;
   const options: NotificationOptions = {
@@ -148,7 +148,7 @@ export async function showBrowserNotification({
     try {
       const swReg = await registerBrowserApp();
       await swReg.showNotification(title, options);
-      return;
+      return true;
     } catch {
       // Fall back to direct Notification API below.
     }
@@ -163,7 +163,8 @@ export async function showBrowserNotification({
       }
       notification.close();
     };
+    return true;
   } catch {
-    // Ignore environments where direct Notification constructor is disallowed.
+    return false;
   }
 }

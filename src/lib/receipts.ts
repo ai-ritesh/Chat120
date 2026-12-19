@@ -44,6 +44,7 @@ export function useChatReceipts({
   activeChatId,
   visibleThrough,
   notificationsEnabled,
+  onNotificationFailure,
   blockedUsers,
   chatLabels,
 }: {
@@ -53,6 +54,7 @@ export function useChatReceipts({
   activeChatId: string | undefined;
   visibleThrough: Timestamp | undefined;
   notificationsEnabled: boolean;
+  onNotificationFailure: () => void;
   blockedUsers?: string[];
   chatLabels?: Record<string, string>;
 }) {
@@ -65,6 +67,8 @@ export function useChatReceipts({
   const blockedRef = useRef(blockedUsers);
   const seenRef = useRef(seenThrough);
   seenRef.current = seenThrough;
+  const failureRef = useRef(onNotificationFailure);
+  failureRef.current = onNotificationFailure;
   const labelsRef = useRef(chatLabels);
 
   activeChatRef.current = activeChatId;
@@ -92,9 +96,11 @@ export function useChatReceipts({
       snapshot => {
         if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
         const latestDoc = snapshot.docs[0];
-
-
-        if (!latestDoc) return;
+        const firstSnapshot = !latestTimes.current.has(id);
+        if (!latestDoc) {
+          if (firstSnapshot) latestTimes.current.set(id, 0);
+          return;
+        }
         const through = latestDoc.get('createdAt') as Timestamp | undefined;
         if (!through?.toMillis || through.toMillis() < (latestTimes.current.get(id) ?? 0)) return;
         latestTimes.current.set(id, through.toMillis());
@@ -116,7 +122,7 @@ export function useChatReceipts({
 
         // Use the last confirmed delivery from before this snapshot on Chrome restart.
         const since = notificationsSince(uid, startedAtRef.current);
-        const isFreshMessage = through.toMillis() >= since && through.toMillis() > (seenRef.current[id] ?? 0);
+        const isFreshMessage = (!firstSnapshot || through.toMillis() >= since) && through.toMillis() > (seenRef.current[id] ?? 0);
         if (notifiedIdsRef.current.has(key)) return;
         notifiedIdsRef.current.add(key);
 
@@ -134,7 +140,7 @@ export function useChatReceipts({
             body: through.toMillis() < startedAtRef.current ? 'You have unread messages' : 'Sent you a message',
             chatId: id,
             tag: `chat120-${id}`,
-          });
+          }).then(sent => { if (!sent) failureRef.current(); });
         }
       },
       error => console.warn('Could not track delivery:', error.code),
