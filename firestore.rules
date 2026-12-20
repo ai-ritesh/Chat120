@@ -214,19 +214,10 @@ service cloud.firestore {
 
     function canRemoveMessage(chatId, message) {
       let chat = chatData(chatId);
-      let created = message.get('createdAt', null);
-      return isMember(chat) && approvedChat(chat) &&
-        ((message.senderId == currentUid() && (created == null || message.get('deletedForEveryone', false) ||
-          get(profilePath(currentUid())).data.get('deletingAccount', false) == true)) ||
-          (created is timestamp && messageTimerElapsed(chat, message.senderId, created)));
-    }
-
-    function messageTimerElapsed(chat, senderId, created) {
-      let profile = get(profilePath(senderId)).data;
-      let expiresAt = profile.get('expiresAt', null);
-      let lifetimeMs = chat.get('disappearingDuration', profile.get('disappearingDuration', 7200000));
-      return profile.get('isPublic', false) == true && expiresAt is number && expiresAt > 0 && lifetimeMs is number && lifetimeMs >= 30000 &&
-        created.toMillis() + lifetimeMs <= request.time.toMillis();
+      // Only server jobs apply timers. Clients can still finish explicit removals.
+      return isMember(chat) && approvedChat(chat) && message.senderId == currentUid() &&
+        (message.get('createdAt', null) == null || message.get('deletedForEveryone', false) ||
+          get(profilePath(currentUid())).data.get('deletingAccount', false) == true);
     }
 
     function changesOwnReaction(before, after, emoji, uid) {

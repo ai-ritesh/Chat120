@@ -10,6 +10,8 @@ const chat = {disappearingDuration:30000,lastMessageAt:{isEqual:value=>value===o
 const due = (owner, room=chat, item=message) => temporaryMessageDue(owner,room,item,'temp',now);
 assert(due(temporary));
 assert(!due(permanent));
+assert(!due({...temporary,disappearingDuration:null},chat));
+assert(!expiredProfile({...permanent,expiresAt:1},now));
 assert(!due({...temporary,isPublic:false}));
 assert(!due({...temporary,isTemporary:false}));
 assert(!due(temporary,{disappearingDuration:null}));

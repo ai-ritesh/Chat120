@@ -141,8 +141,8 @@ export const AUTO_DELETE_OPTIONS = [
   { id: '5m', label: '5 Minutes (Burner)', ms: 5 * 60 * 1000 },
   { id: '15m', label: '15 Minutes', ms: 15 * 60 * 1000 },
   { id: '30m', label: '30 Minutes', ms: 30 * 60 * 1000 },
-  { id: '1h', label: '1 Hour', ms: 60 * 60 * 1000 },
-  { id: '2h', label: '2 Hours (Default)', ms: 2 * 60 * 60 * 1000 },
+  { id: '1h', label: '1 Hour (Default)', ms: 60 * 60 * 1000 },
+  { id: '2h', label: '2 Hours', ms: 2 * 60 * 60 * 1000 },
   { id: '6h', label: '6 Hours', ms: 6 * 60 * 60 * 1000 },
   { id: '12h', label: '12 Hours', ms: 12 * 60 * 60 * 1000 },
   { id: '24h', label: '24 Hours', ms: 24 * 60 * 60 * 1000 },
@@ -158,13 +158,13 @@ export const DISAPPEARING_MESSAGE_OPTIONS = [
   { id: '1h', label: '1 Hour', ms: 60 * 60 * 1000 },
   { id: '2h', label: '2 Hours (Default)', ms: 2 * 60 * 60 * 1000 },
   { id: '24h', label: '24 Hours', ms: 24 * 60 * 60 * 1000 },
-  { id: 'off', label: 'Off (Keep until account wipe)', ms: null },
+  { id: 'off', label: 'Off (Keep until ID expires)', ms: null },
 ];
 
 export const DEFAULT_DISAPPEARING_MS = 2 * 60 * 60 * 1000;
 
 export function getDisappearingDuration(chat?: { disappearingDuration?: number | null } | null, user?: { isPublic?: boolean; disappearingDuration?: number | null; expiresAt?: number | null } | null): number | null {
-  if (user && (!user.isPublic || user.expiresAt === null || user.expiresAt === 0)) return null;
+  if (user && (!user.isPublic || !user.expiresAt || user.disappearingDuration === null)) return null;
   if (chat && chat.disappearingDuration !== undefined) {
     return chat.disappearingDuration;
   }
@@ -461,7 +461,7 @@ const formatDatePill = (timestamp: any): string => {
 const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall?: () => void; restoreError?: string }> = ({ onJoin, onInstall, restoreError }) => {
   const [name, setName] = useState('');
   const [selectedAnimal, setSelectedAnimal] = useState('fox');
-  const [autoDeleteOption, setAutoDeleteOption] = useState<string>('never');
+  const [autoDeleteOption, setAutoDeleteOption] = useState<string>('1h');
   const [publicProfile, setPublicProfile] = useState(false);
   const [assignedUid] = useState(() => generateShortUserId());
   const [loading, setLoading] = useState(false);
@@ -495,7 +495,7 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall
       const uid = assignedUid;
       const now = Date.now();
       const chosenPreset = AUTO_DELETE_OPTIONS.find(o => o.id === autoDeleteOption);
-      const durationMs = chosenPreset ? chosenPreset.ms : 2 * 60 * 60 * 1000;
+      const durationMs = chosenPreset ? chosenPreset.ms : 60 * 60 * 1000;
       const expiresAt = durationMs !== null ? now + durationMs : null;
 
       const profile: UserProfile = {
@@ -665,7 +665,6 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall
           {publicProfile ? 'Public · Anyone can message you' : 'Private · Approve new chats first'}
           <input type="checkbox" role="switch" aria-label="Public profile" checked={publicProfile} onChange={event => {
             setPublicProfile(event.target.checked);
-            setAutoDeleteOption(event.target.checked ? '2h' : 'never');
           }} />
         </label>
         <div className="bg-[#111b21] p-2 rounded-2xl border border-[#3b4a54]/60 space-y-1 shrink-0">
@@ -675,7 +674,7 @@ const NameEntryScreen: React.FC<{ onJoin: (user: UserProfile) => void; onInstall
               <span className="text-[11px] font-bold text-[#e9edef]">Session Lifetime</span>
             </div>
             <span className="text-[10px] text-emerald-400 font-semibold bg-emerald-500/10 px-2 py-0.5 rounded-md border border-emerald-500/20">
-              {autoDeleteOption === 'never' ? 'Manual Delete Only' : autoDeleteOption === '2h' ? '120 Mins (Default)' : 'Auto-Destruct'}
+              {autoDeleteOption === 'never' ? 'Manual Delete Only' : autoDeleteOption === '1h' ? '60 Mins (Default)' : 'Auto-Destruct'}
             </span>
           </div>
           <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
@@ -2103,8 +2102,8 @@ const ProfileModal = ({
                       { ms: 5 * 60 * 1000, label: '5m' },
                       { ms: 15 * 60 * 1000, label: '15m' },
                       { ms: 30 * 60 * 1000, label: '30m' },
-                      { ms: 60 * 60 * 1000, label: '1h' },
-                      { ms: 2 * 60 * 60 * 1000, label: '2h (Default)' },
+                      { ms: 60 * 60 * 1000, label: '1h (Default)' },
+                      { ms: 2 * 60 * 60 * 1000, label: '2h' },
                       { ms: 6 * 60 * 60 * 1000, label: '6h' },
                       { ms: 12 * 60 * 60 * 1000, label: '12h' },
                       { ms: 24 * 60 * 60 * 1000, label: '24h' },
@@ -2161,7 +2160,7 @@ const ProfileModal = ({
                   <span className="text-[10px] text-[#8696a0] block mb-1.5 font-medium">Global default timer for all chats:</span>
                   <div className="grid grid-cols-3 gap-1.5 text-center">
                     {DISAPPEARING_MESSAGE_OPTIONS.map((opt) => {
-                      const isActive = (user.disappearingDuration ?? DEFAULT_DISAPPEARING_MS) === opt.ms;
+                      const isActive = (user.disappearingDuration === undefined ? DEFAULT_DISAPPEARING_MS : user.disappearingDuration) === opt.ms;
                       return (
                         <button
                           key={opt.id}
@@ -2268,7 +2267,7 @@ const ProfileModal = ({
               <label className="flex items-center justify-between gap-3">
                 <span>{user.isPublic ? 'Public' : 'Private'}
                   <span className="block text-xs text-[#aebac1]">{user.isPublic
-                    ? 'Anyone can message you. Switching to private keeps your ID and sent messages.'
+                    ? 'Anyone can message you. Changing privacy keeps your current session lifetime.'
                     : 'New chats need approval. Switching to public also accepts pending requests.'}</span>
                 </span>
                 <button type="button" role="switch" aria-label="Public profile" aria-checked={!!user.isPublic}
@@ -3257,9 +3256,7 @@ export default function App() {
     if (!user) return;
     const isPublic = !user.isPublic;
     try {
-      const changes = isPublic ? { isPublic } : {
-        isPublic, expiresAt: null, isTemporary: false, autoDeleteDuration: null, disappearingDuration: null,
-      };
+      const changes = { isPublic };
       await updateDoc(doc(db, 'users', user.uid), changes);
       const updated = { ...user, ...changes };
       setUser(updated);
@@ -3601,68 +3598,7 @@ export default function App() {
     return activeUploads.filter(upload => upload.chatId === chatId && !savedIds.has(upload.id));
   }, [activeChat?.id, activeChatNeedsApproval, activeUploads, messages]);
 
-  // Dual-speed message and chunk permanent sweeper across active chat and all user chats
-  useEffect(() => {
-    if (!user) return;
-
-    // Fast sweeper (every 4s) for the active chat so short burners (30s/1m) disappear and purge immediately
-    const sweepActiveChat = async () => {
-      if (!activeChat || activeChat.archived || needsChatApproval(activeChat)) return;
-      const duration = getDisappearingDuration(activeChat, user);
-      if (duration === null) return; // Off
-
-      const now = Date.now();
-      const expiredMsgs = messages.filter(m => {
-        if (!m.createdAt || m.chatId !== activeChat.id || m.senderId !== user.uid) return false;
-        const msgTime = m.createdAt?.toMillis ? m.createdAt.toMillis() : (m.createdAt?.toDate ? m.createdAt.toDate().getTime() : new Date(m.createdAt).getTime());
-        return (now - msgTime > duration);
-      });
-
-      for (const expMsg of expiredMsgs) {
-        await purgeMessageWithChunks(activeChat.id, expMsg.id, expMsg.isChunked).catch(error => {
-          console.warn('Failed to delete expired message:', error);
-        });
-      }
-    };
-
-    void sweepActiveChat();
-    const fastInterval = setInterval(sweepActiveChat, 4000);
-
-    // Global background sweeper (every 20s) across all chats so expired messages in inactive chats are also purged with chunks
-    const sweepAllChats = async () => {
-      if (!chats || chats.length === 0) return;
-      const now = Date.now();
-      for (const chat of chats) {
-        if (chat.archived || needsChatApproval(chat)) continue;
-        const duration = getDisappearingDuration(chat, user);
-        if (duration === null) continue; // Off
-
-        try {
-          const msgsSnap = await getDocs(query(collection(db, 'chats', chat.id, 'messages'), where('senderId', '==', user.uid)));
-          for (const mDoc of msgsSnap.docs) {
-            const mData = mDoc.data();
-            if (!mData.createdAt) continue;
-            const msgTime = mData.createdAt?.toMillis 
-              ? mData.createdAt.toMillis() 
-              : (mData.createdAt?.toDate ? mData.createdAt.toDate().getTime() : new Date(mData.createdAt).getTime());
-            if (now - msgTime > duration) {
-              await purgeMessageWithChunks(chat.id, mDoc.id, mData.isChunked);
-            }
-          }
-        } catch {
-          // ignore background sweep errors
-        }
-      }
-    };
-
-    const slowInterval = setInterval(sweepAllChats, 20000);
-
-    return () => {
-      clearInterval(fastInterval);
-      clearInterval(slowInterval);
-    };
-  }, [activeChat, messages, chats, user]);
-
+  // Vercel handles expiry. Firestore listeners reflect completed server deletions.
   const clearLocalSession = () => {
     for (const task of Object.values(uploadTasksRef.current)) task.cancel();
     for (const item of activeUploads) {
@@ -6940,7 +6876,7 @@ export default function App() {
               </div>
 
               <div className="bg-[#111b21] p-3 rounded-xl border border-emerald-500/20 text-xs text-[#8696a0] leading-relaxed">
-                When enabled, new messages and media sent in this chat will permanently self-destruct for both participants after the chosen time. All files, photos, and chunks are purged with zero residual database traces.
+                The server checks messages and files every 15 minutes. Off keeps them until the temporary ID expires. Permanent profiles keep their own messages and files.
               </div>
 
               <div className="space-y-1.5">
