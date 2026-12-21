@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "test": "node --test tests/neon.mjs tests/capacity.mjs tests/session-errors.mjs tests/browser-alerts.mjs"
+    "test": "node --test tests/neon.mjs tests/capacity.mjs tests/session-errors.mjs tests/browser-alerts.mjs tests/permanent-timers.mjs",
+    "test:storage": "node tests/storage-cycle.mjs"
   },
   "dependencies": {
     "@google/genai": "^1.29.0",
@@ -22,6 +23,7 @@
     "date-fns": "^4.1.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "fflate": "^0.8.4",
     "firebase": "^12.11.0",
     "html5-qrcode": "^2.3.8",
     "jose": "^6.3.1",

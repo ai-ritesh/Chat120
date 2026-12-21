@@ -1,0 +1,43 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {PGlite} from '@electric-sql/pglite';
+import {schema} from '../server/database.js';
+import {request,cleanup} from '../server/store.js';
+
+test('permanent opt-in only affects new sent messages and attachments, never profiles or peers', async t=>{
+  const sql=new PGlite();
+  t.after(()=>sql.close());
+  await sql.exec(schema);
+  let now=1800000000000;
+  const set=(path,data)=>({mode:'set',path,data});
+  const update=(path,data)=>({mode:'update',path,data});
+  const send=(actor,...writes)=>sql.transaction(tx=>request(tx,actor,{action:'commit',writes},now));
+  const exists=async path=>(await sql.query('SELECT path FROM chat120_docs WHERE path=$1',[path])).rows.length===1;
+  for(const uid of ['A','B'])await send(uid,set('accountSessions/'+uid,{uid}),set('users/'+uid,{uid,authUid:uid,isPublic:uid==='B',autoDeleteDuration:null}));
+  const room='chats/dm',base=room+'/messages/';
+  await send('A',set(room,{participants:['A','B'],type:'dm',requestStatus:'accepted',requestSenderId:'A',requestReceiverId:'B',disappearingDuration:30000}));
+  const post=(actor,id)=>send(actor,set(base+id,{chatId:'dm',senderId:actor,type:'text',text:id,createdAt:{$op:'now'}}));
+  const timer=(chatId,duration)=>update('users/A',{setPersonalTimer:{chatId,duration}});
+  await post('A','history');
+  await assert.rejects(send('B',timer('global',30000)),{reason:'permission-denied'});
+  await send('A',timer('global',30000));
+  await post('A','short');await post('B','peer');
+  await send('A',set(base+'media',{chatId:'dm',senderId:'A',isChunked:true,totalChunks:1}),
+    set(base+'media/chunks/0',{index:0,data:'abcd'}),update(base+'media',{createdAt:{$op:'now'}}));
+  assert.equal((await cleanup(sql,now+29999)).messages,0);
+  now+=30000;
+  assert.deepEqual(await cleanup(sql,now),{messages:2,profiles:0});
+  for(const name of ['media','media/chunks/0','short']) assert(!await exists(base+name));
+  await send('A',timer('dm',null));await post('A','off');
+  now+=60000;
+  assert.equal((await cleanup(sql,now)).messages,0);
+  await send('A',timer('dm',30000));await post('A','chat');
+  now+=30000;
+  assert.equal((await cleanup(sql,now)).messages,1);
+  assert(!await exists(base+'chat'));
+  await post('A','cancelled');now++;
+  await send('A',timer('global',null));
+  now+=86400000;
+  assert.equal((await cleanup(sql,now)).messages,0);
+  for(const path of ['users/A','users/B','accountSessions/A','accountSessions/B',base+'peer',base+'history',base+'off',base+'cancelled']) assert(await exists(path),path);
+});

@@ -1,3 +1,4 @@
+import { supportsOfficeText } from '../lib/officePreview';
 import type { SpreadsheetSheetPreview } from '../lib/spreadsheetPreview';
 import React, { useEffect, useState, useMemo } from 'react';
 import { 
@@ -77,7 +78,7 @@ export function getOfficeFileInfo(fileName?: string, mimeType?: string): OfficeF
         accent: '#c43e1c',
         badgeBg: 'bg-orange-500/20 text-orange-300'
       },
-      canPreviewInApp: false,
+      canPreviewInApp: supportsOfficeText(fileName || ''),
       isSpreadsheet: false,
       isTextDoc: false
     };
@@ -96,7 +97,7 @@ export function getOfficeFileInfo(fileName?: string, mimeType?: string): OfficeF
         accent: '#185abd',
         badgeBg: 'bg-blue-500/20 text-blue-300'
       },
-      canPreviewInApp: ext === 'rtf',
+      canPreviewInApp: ext === 'rtf' || supportsOfficeText(fileName || ''),
       isSpreadsheet: false,
       isTextDoc: ext === 'rtf'
     };
@@ -540,7 +541,7 @@ export const OfficeTextViewerModal: React.FC<{
                   {lines.length} Lines · {wordCount} Words
                 </span>
               </div>
-              <p className="text-[11px] text-[#8696a0]">Text &amp; Notes Reader</p>
+              <p className="text-[11px] text-[#8696a0]">{supportsOfficeText(fileName) ? 'Text preview · Download for original formatting and images' : 'Text & Notes Reader'}</p>
             </div>
           </div>
 
@@ -661,7 +662,7 @@ export const OfficeDocumentModal: React.FC<{
             </button>
           )}
 
-          {info.isTextDoc && onOpenText && (
+          {(info.isTextDoc || supportsOfficeText(fileName)) && onOpenText && (
             <button
               type="button"
               onClick={() => {
@@ -751,7 +752,7 @@ export const OfficeFileCard: React.FC<{
         {/* File Name & Office Label */}
         <button
           type="button"
-          onClick={info.isSpreadsheet && onPreviewSpreadsheet ? onPreviewSpreadsheet : onOpenDetails}
+          onClick={info.isSpreadsheet && onPreviewSpreadsheet ? onPreviewSpreadsheet : supportsOfficeText(fileName || '') ? onPreviewText : onOpenDetails}
           disabled={info.isSpreadsheet && isLoadingSpreadsheet}
           className="flex-1 min-w-0 text-left disabled:opacity-50"
         >
@@ -787,7 +788,7 @@ export const OfficeFileCard: React.FC<{
           )}
 
           {/* In-app Text Document Preview */}
-          {info.isTextDoc && !info.isSpreadsheet && onPreviewText && (
+          {(info.isTextDoc || supportsOfficeText(fileName || '')) && !info.isSpreadsheet && onPreviewText && (
             <button
               type="button"
               onClick={onPreviewText}

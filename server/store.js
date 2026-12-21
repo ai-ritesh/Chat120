@@ -218,6 +218,7 @@ export async function request(sql, auth, req, now = Date.now()) {
     );
     u.expiresAt = u.autoDeleteDuration === null ? null : now + u.autoDeleteDuration;
     u.isTemporary = u.expiresAt !== null;
+    delete u.personalTimers;
     await put(sql, entry.path, u);
     await put(sql, session, { uid: id });
     return {};
@@ -257,11 +258,26 @@ export async function request(sql, auth, req, now = Date.now()) {
             'expiresAt',
             'disappearingDuration',
             'deletingAccount',
+            'setPersonalTimer',
           ),
       );
+      if ('setPersonalTimer' in data) {
+        ok(only('setPersonalTimer') && old.isTemporary === false && old.expiresAt === null);
+        const {chatId, duration} = data.setPersonalTimer;
+        ok(valid(chatId) && (duration === null || (Number.isSafeInteger(duration) && duration >= 30000 && duration <= 86400000)));
+        if (chatId !== 'global') {
+          const room = await load('chats/' + chatId);
+          ok(member(room, uid) && approved(room));
+        }
+        delete next.setPersonalTimer;
+        // Changing the global default resets overrides. No old history is enrolled.
+        next.personalTimers = chatId === 'global' ? {} : {...old.personalTimers};
+        next.personalTimers[chatId] = { duration, since: now };
+      }
       if (['expiresAt', 'isTemporary', 'autoDeleteDuration'].some((k) => k in data)) {
         const duration = next.autoDeleteDuration;
         ok(duration === null || (Number.isSafeInteger(duration) && duration >= 30000));
+        if (old.isTemporary !== (duration !== null)) delete next.personalTimers;
         next.isTemporary = duration !== null;
         next.expiresAt = duration === null ? null : now + duration;
       }
@@ -440,6 +456,13 @@ export async function request(sql, auth, req, now = Date.now()) {
       ok(Number(rows[0].n) === old.totalChunks);
       delete next.uploadStartedAt;
     }
+    if (parts.length===4 && !del && !old?.createdAt) {
+      delete next.personalExpiry;
+      if (next.createdAt && profile.isTemporary === false) {
+        const timer = profile.personalTimers?.[id] ?? profile.personalTimers?.global;
+        if (timer?.duration) next.personalExpiry = { due:now+timer.duration, since:timer.since };
+      }
+    }
     if (parts.length === 4 && next.deletedForEveryone)
       await sql.query('DELETE FROM chat120_docs WHERE parent=$1', [path + '/chunks']);
     if (del) await drop(sql, path);
@@ -553,12 +576,16 @@ export async function cleanup(sql, now = Date.now()) {
     drafts.rows.map((row) => row.path),
   );
   const users = await sql.query(
-    "SELECT body FROM chat120_docs WHERE parent='users' AND body->'isTemporary'='true'::jsonb",
+    "SELECT body FROM chat120_docs WHERE parent='users' AND (body->'isTemporary'='true'::jsonb OR body ? 'personalTimers')",
   );
   const expired = [],
     active = new Map();
   for (const { body: u } of users.rows) {
-    if (!valid(u.uid) || !Number.isSafeInteger(u.expiresAt) || u.expiresAt <= 0) continue;
+    if (u.isTemporary === false && u.expiresAt === null && u.personalTimers && valid(u.uid)) {
+      active.set(u.uid, u.personalTimers);
+      continue;
+    }
+    if (u.isTemporary !== true || !valid(u.uid) || !Number.isSafeInteger(u.expiresAt) || u.expiresAt <= 0) continue;
     if (u.expiresAt <= now) expired.push(u);
     else if (u.isPublic === true && u.disappearingDuration !== null)
       active.set(u.uid, u.disappearingDuration ?? 7200000);
@@ -569,13 +596,19 @@ export async function cleanup(sql, now = Date.now()) {
   }
   if (!active.size) return result;
   const sent = await sql.query(
-    `SELECT m.path,m.body->>'senderId' AS sender,m.body->'createdAt' AS created,
+    `SELECT m.path,m.body->>'senderId' AS sender,m.body->'createdAt' AS created,m.body->'personalExpiry' AS personal,
             c.body->'disappearingDuration' AS timer,c.body ? 'disappearingDuration' AS custom
        FROM chat120_docs m JOIN chat120_docs c ON c.path=split_part(m.path,'/messages/',1)
       WHERE m.parent LIKE 'chats/%/messages' AND m.body->>'senderId'=ANY($1::text[]) AND m.body ? 'createdAt'`,
     [[...active.keys()]],
   );
-  const due = sent.rows.filter(({ sender, created, timer, custom }) => {
+  const due = sent.rows.filter(({ path, sender, created, timer, custom, personal }) => {
+    const preference = active.get(sender);
+    if (typeof preference === 'object') {
+      const setting = preference[path.split('/')[1]] ?? preference.global;
+      return !!setting?.duration && personal?.since === setting.since &&
+        Number.isSafeInteger(personal?.due) && personal.due <= now;
+    }
     const duration = custom ? timer : active.get(sender);
     return Number.isSafeInteger(duration) && duration >= 30000 && created?.$time + duration <= now;
   });

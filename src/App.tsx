@@ -115,6 +115,7 @@ import {
   getOfficeFileInfo, 
   OfficeIcon 
 } from './components/OfficeFileViewer';
+import { officeText, supportsOfficeText } from './lib/officePreview';
 import { MAX_SPREADSHEET_PREVIEW_BYTES, readSpreadsheetPreview, type SpreadsheetSheetPreview } from './lib/spreadsheetPreview';
 import { Timestamp } from 'firebase/firestore';
 import { removeAccount } from './lib/removeAccount';
@@ -163,7 +164,10 @@ export const DISAPPEARING_MESSAGE_OPTIONS = [
 
 export const DEFAULT_DISAPPEARING_MS = 2 * 60 * 60 * 1000;
 
-export function getDisappearingDuration(chat?: { disappearingDuration?: number | null } | null, user?: { isPublic?: boolean; disappearingDuration?: number | null; expiresAt?: number | null } | null): number | null {
+export function getDisappearingDuration(chat?: { id?: string; disappearingDuration?: number | null } | null, user?: Partial<UserProfile> | null): number | null {
+  if (user?.isTemporary === false && user.expiresAt === null) {
+    return (user.personalTimers?.[chat?.id ?? 'global'] ?? user.personalTimers?.global)?.duration ?? null;
+  }
   if (user && (!user.isPublic || !user.expiresAt || user.disappearingDuration === null)) return null;
   if (chat && chat.disappearingDuration !== undefined) {
     return chat.disappearingDuration;
@@ -313,6 +317,7 @@ interface UserProfile {
   expiresAt?: number | null;
   autoDeleteDuration?: number | null;
   disappearingDuration?: number | null;
+  personalTimers?: Record<string, {duration: number | null; since: number}>;
   guestCreatedAt?: number;
   blockedUsers?: string[];
 }
@@ -1235,7 +1240,7 @@ const MessageBubble: React.FC<{
   onOpenSpreadsheet?: (fileName: string, sheets: SpreadsheetSheetPreview[], downloadUrl?: string) => void;
   receipt?: ReturnType<typeof receiptStatus>;
   onOpenTextDoc?: (fileName: string, textContent: string, downloadUrl?: string) => void;
-  onOpenDocDetails?: (fileName: string, fileSize?: number, downloadUrl?: string, onPreviewSpreadsheet?: () => void) => void;
+  onOpenDocDetails?: (fileName: string, fileSize?: number, downloadUrl?: string, onPreviewSpreadsheet?: () => void, onPreviewText?: () => void) => void;
 }> = ({ 
   message, 
   isOwn, 
@@ -1364,15 +1369,18 @@ const MessageBubble: React.FC<{
     setAttachmentError('');
     try {
       const downloadUrl = await resolveFileUrl();
-      let text = message.textContent;
+      const office = supportsOfficeText(message.fileName || '');
+      let text = office ? null : message.textContent;
       if (text == null) {
         const response = await fetch(downloadUrl);
         if (!response.ok) throw new Error('Could not load the document.');
-        text = await response.text();
+        text = office
+          ? await officeText(await response.blob(), message.fileName!)
+          : await response.text();
       }
       if (attachmentMounted.current) onOpenTextDoc?.(message.fileName || 'Document.txt', text, downloadUrl);
     } catch {
-      setAttachmentError('Could not preview the document.');
+      setAttachmentError('Could not preview the document. Download it to open the original.');
     }
   };
 
@@ -1567,7 +1575,7 @@ const MessageBubble: React.FC<{
             onPreviewSpreadsheet={handlePreviewSpreadsheet}
             onPreviewText={handlePreviewTextDoc}
             onOpenDetails={() => {
-              onOpenDocDetails?.(message.fileName || 'Document', message.fileSize, chunkedMediaUrl || message.fileUrl, handlePreviewSpreadsheet);
+              onOpenDocDetails?.(message.fileName || 'Document', message.fileSize, chunkedMediaUrl || message.fileUrl, handlePreviewSpreadsheet, handlePreviewTextDoc);
             }}
           />
         )}
@@ -2144,23 +2152,23 @@ const ProfileModal = ({
                   <div>
                     <p className="text-xs font-semibold text-[#e9edef]">Disappearing Messages</p>
                     <p className="text-[10px] text-[#8696a0]">
-                      {user.expiresAt && !user.isPublic ? 'Private messages stay until your temporary ID expires.' : user.expiresAt ? 'Your sent messages and media expire on this timer.' : 'Your permanent profile keeps your messages and files.'}
+                      {user.expiresAt && !user.isPublic ? 'Private messages stay until your temporary ID expires.' : user.expiresAt ? 'Your sent messages and media expire on this timer.' : 'Off by default. A timer applies only to your new messages and files. Changing this default resets your chat timers.'}
                     </p>
                   </div>
                 </div>
                 <span className="text-xs font-mono font-bold px-2.5 py-1 rounded-lg text-sky-400 bg-sky-500/15">
-                  {!user.expiresAt || !user.isPublic ? 'Off' : user.disappearingDuration !== undefined
+                  {!user.expiresAt ? (DISAPPEARING_MESSAGE_OPTIONS.find(o => o.ms === getDisappearingDuration(null,user))?.label.split(' (')[0] ?? 'Off') : !user.isPublic ? 'Off' : user.disappearingDuration !== undefined
                     ? (DISAPPEARING_MESSAGE_OPTIONS.find(o => o.ms === user.disappearingDuration)?.label || 'Custom')
                     : '2 Hours (Default)'}
                 </span>
               </div>
 
-              {Boolean(user.expiresAt && user.isPublic) && onUpdateDisappearingDuration && (
+              {Boolean(user.isTemporary === false || (user.expiresAt && user.isPublic)) && onUpdateDisappearingDuration && (
                 <div className="pt-2 border-t border-[#3b4a54]/50">
                   <span className="text-[10px] text-[#8696a0] block mb-1.5 font-medium">Global default timer for all chats:</span>
                   <div className="grid grid-cols-3 gap-1.5 text-center">
                     {DISAPPEARING_MESSAGE_OPTIONS.map((opt) => {
-                      const isActive = (user.disappearingDuration === undefined ? DEFAULT_DISAPPEARING_MS : user.disappearingDuration) === opt.ms;
+                      const isActive = getDisappearingDuration(null,user) === opt.ms;
                       return (
                         <button
                           key={opt.id}
@@ -2174,7 +2182,7 @@ const ProfileModal = ({
                           )}
                           title={opt.label}
                         >
-                          {opt.label.replace(' (Instant Burner)', '').replace(' (Ephemeral)', '').replace(' (Default)', '').replace(' (Keep until account wipe)', '')}
+                          {opt.ms === null ? 'Off' : opt.label.replace(' (Instant Burner)', '').replace(' (Ephemeral)', '').replace(' (Default)', '').replace(' (Keep until account wipe)', '')}
                         </button>
                       );
                     })}
@@ -3128,6 +3136,7 @@ export default function App() {
     fileSize?: number;
     downloadUrl?: string;
     onPreviewSpreadsheet?: () => void;
+    onPreviewText?: () => void;
   } | null>(null);
 
   // WhatsApp-style message deletion & selection mode states
@@ -3712,6 +3721,7 @@ export default function App() {
       });
       const updatedUser: UserProfile = {
         ...user,
+        personalTimers: user.isTemporary === (newDurationMs !== null) ? user.personalTimers : undefined,
         expiresAt: newExpiresAt,
         autoDeleteDuration: newDurationMs,
         isTemporary: newDurationMs !== null,
@@ -3733,9 +3743,25 @@ export default function App() {
     }
   };
 
+  const setPersonalTimer = async (chatId: string, duration: number | null) => {
+    if (!user || user.isTemporary !== false) return;
+    try {
+      const ref = doc(db,'users',user.uid);
+      await updateDoc(ref,{setPersonalTimer:{chatId,duration}});
+      const fresh = await getDocFromServer(ref);
+      if (!fresh.exists()) return;
+      const updated = {...user, personalTimers:fresh.get('personalTimers')};
+      setUser(updated);
+      cacheSessionProfile(updated);
+      setShowDisappearingModal(false);
+      showNotification(duration ? 'Timer enabled for your new messages and files.' : 'Your timer is off.');
+    } catch { showNotification('Could not save your message timer.'); }
+  };
+
   // Update global default disappearing messages duration in user profile
   const handleUpdateGlobalDisappearingTimer = async (durationMs: number | null) => {
     if (!user) return;
+    if (user.isTemporary === false) return setPersonalTimer('global',durationMs);
     try {
       await updateDoc(doc(db, 'users', user.uid), {
         disappearingDuration: durationMs
@@ -3757,6 +3783,7 @@ export default function App() {
 
   // Update per-chat disappearing messages duration
   const handleUpdateChatDisappearingTimer = async (durationMs: number | null) => {
+    if (activeChat && user?.isTemporary === false && !needsChatApproval(activeChat)) return setPersonalTimer(activeChat.id,durationMs);
     if (!activeChat || !user?.isPublic || !user.expiresAt || needsChatApproval(activeChat) ||
       (activeChat.type === 'group' && activeChat.createdBy !== user.uid)) return;
     try {
@@ -6006,7 +6033,7 @@ export default function App() {
                         </p>
                         <button
                           type="button"
-                          disabled={!user.isPublic || !user.expiresAt || isChatPending || (activeChat.type === 'group' && activeChat.createdBy !== user.uid)}
+                          disabled={isChatPending || (user.isTemporary !== false && (!user.isPublic || !user.expiresAt || (activeChat.type === 'group' && activeChat.createdBy !== user.uid)))}
                           onClick={(e) => { e.stopPropagation(); setShowDisappearingModal(true); }}
                           className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] bg-[#00a884]/15 hover:bg-[#00a884]/25 text-[#00a884] border border-[#00a884]/30 transition shrink-0"
                           title="Change disappearing messages timer"
@@ -6075,7 +6102,7 @@ export default function App() {
 
                           {/* Disappearing messages timer action */}
                           <button 
-                            disabled={!user.isPublic || !user.expiresAt || isChatPending || (activeChat.type === 'group' && activeChat.createdBy !== user.uid)}
+                            disabled={isChatPending || (user.isTemporary !== false && (!user.isPublic || !user.expiresAt || (activeChat.type === 'group' && activeChat.createdBy !== user.uid)))}
                             onClick={() => { setShowDisappearingModal(true); setShowChatMenu(false); }}
                             className="w-full px-4 py-2.5 text-left text-[#e9edef] hover:bg-[#111b21] flex items-center gap-2.5 transition"
                           >
@@ -6322,8 +6349,8 @@ export default function App() {
                         onOpenFullscreenCode={(codeData) => setFullscreenCodeData(codeData)}
                         onOpenSpreadsheet={(fileName, sheets, downloadUrl) => setOfficeSpreadsheetData({ fileName, sheets, downloadUrl })}
                         onOpenTextDoc={(fileName, textContent, downloadUrl) => setOfficeTextData({ fileName, textContent, downloadUrl })}
-                        onOpenDocDetails={(fileName, fileSize, downloadUrl, onPreviewSpreadsheet) => {
-                          setOfficeDocDetails({ fileName, fileSize, downloadUrl, onPreviewSpreadsheet });
+                        onOpenDocDetails={(fileName, fileSize, downloadUrl, onPreviewSpreadsheet, onPreviewText) => {
+                          setOfficeDocDetails({ fileName, fileSize, downloadUrl, onPreviewSpreadsheet, onPreviewText });
                         }}
                         onReact={(msgId, emoji) => handleToggleReaction(msgId, emoji)}
                         onTogglePin={(msgId, currentPin) => handleTogglePin(msgId, currentPin)}
@@ -6885,7 +6912,7 @@ export default function App() {
               </div>
 
               <div className="bg-[#111b21] p-3 rounded-xl border border-emerald-500/20 text-xs text-[#8696a0] leading-relaxed">
-                The server checks messages and files every 15 minutes. Off keeps them until the temporary ID expires. Permanent profiles keep their own messages and files.
+                The server checks every 15 minutes. {user?.isTemporary === false ? 'Only your new messages and attachments in this chat expire. Your account stays permanent. Changing the timer cancels previous timers for this chat.' : 'Off keeps messages and files until the temporary ID expires.'}
               </div>
 
               <div className="space-y-1.5">
@@ -6908,7 +6935,7 @@ export default function App() {
                     >
                       <div className="flex items-center gap-2">
                         <Clock className={cn("w-3.5 h-3.5", isSelected ? "text-[#00a884]" : "text-[#8696a0]")} />
-                        <span>{opt.label}</span>
+                        <span>{user?.isTemporary === false ? opt.label.split(' (')[0] : opt.label}</span>
                       </div>
                       {isSelected && (
                         <span className="w-2 h-2 rounded-full bg-[#00a884]"></span>
@@ -7554,6 +7581,7 @@ export default function App() {
             fileName={officeDocDetails.fileName}
             fileSize={officeDocDetails.fileSize}
             downloadUrl={officeDocDetails.downloadUrl}
+            onOpenText={officeDocDetails.onPreviewText}
             onOpenSpreadsheet={officeDocDetails.onPreviewSpreadsheet}
             showNotification={showNotification}
           />
