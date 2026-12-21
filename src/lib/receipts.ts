@@ -135,7 +135,7 @@ export function useChatReceipts({
             tag: 'chat120-' + id + '/' + message.id,
           }).then(sent => { if (!sent) failureRef.current(); });
         }
-        if (newest && newest.toMillis() > (latestTimes.current.get(id) ?? 0)) {
+        if (newest && newest.toMillis() > Math.max(latestTimes.current.get(id) ?? 0, seenRef.current[id] ?? 0)) {
           latestTimes.current.set(id, newest.toMillis());
           void advanceReceipt(id, uid, newest, false).catch(() => {});
         }
@@ -164,5 +164,5 @@ export function useChatReceipts({
       window.removeEventListener('focus', readWhenFocused);
       document.removeEventListener('visibilitychange', readWhenFocused);
     };
-  }, [uid, activeChatId, visibleThrough]);
+  }, [uid, activeChatId, visibleThrough?.toMillis?.()]);
 }

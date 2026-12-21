@@ -1,0 +1,16 @@
+.env*
+*.zip
+*.log
+coverage/
+tests/
+node_modules/
+dist/
+.git/
+.vercel/
+
+functions/
+build/
+firestore.rules
+firebase.json
+firebase-blueprint.json
+.github/

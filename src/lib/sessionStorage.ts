@@ -48,14 +48,15 @@ export function sessionErrorMessage(error: unknown) {
     case 'auth/unauthorized-domain':
       return 'This Chat120 site is not authorized by its Firebase sign-in configuration.';
     case 'permission-denied':
-      return 'Firebase blocked account access. Check that the latest Chat120 rules are deployed to the database this site uses.';
+      return 'Chat120 could not access this Neon profile.';
     case 'auth/network-request-failed':
     case 'unavailable':
     case 'deadline-exceeded':
-      return 'Chat120 could not reach Firebase. Try again in a moment.';
+      return 'Chat120 could not reach the server. Try again in a moment.';
     case 'auth/too-many-requests':
-    case 'resource-exhausted':
       return 'Firebase is limiting sign-in requests. Wait a moment before trying again.';
+    case 'setup-required':
+      return 'Set the Neon database URL and Firebase project ID on the server.';
     default:
       return 'Chat120 could not open your session. Try again in a moment.';
   }

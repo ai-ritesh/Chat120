@@ -3387,7 +3387,7 @@ export default function App() {
     });
 
     return unsubscribe;
-  }, [user]);
+  }, [user?.uid]);
 
   // Resolve outstanding requests when their recipient switches to public.
   // Recheck visibility in the same transaction so a private toggle wins a race.
@@ -3814,9 +3814,11 @@ export default function App() {
     await handleDeleteAccount();
   };
 
-  // Real-time user search by name or short user ID
+  // Reuse a directory read across keystrokes, only within the same search and account.
+  const directory = useRef<{ uid: string; until: number; result: Promise<UserProfile[]> } | null>(null);
   useEffect(() => {
     if (!user || !searchQuery.trim()) {
+      directory.current = null;
       setSearchedUsers([]);
       setIsSearchingUsers(false);
       return;
@@ -3825,14 +3827,19 @@ export default function App() {
     const queryTerm = searchQuery.trim().toLowerCase();
     setIsSearchingUsers(true);
 
+    let cancelled = false;
     const debounce = setTimeout(async () => {
       try {
-        const snap = await getDocs(collection(db, 'users'));
+        if (directory.current?.uid !== user.uid || directory.current.until <= Date.now()) {
+          const result = getDocs(collection(db, 'users')).then(snap => snap.docs.map(d => d.data() as UserProfile));
+          directory.current = { uid: user.uid, until: Date.now() + 15000, result };
+        }
+        const profiles = await directory.current.result;
+        if (cancelled) return;
         const now = Date.now();
         const matches: UserProfile[] = [];
 
-        snap.forEach(d => {
-          const u = d.data() as UserProfile;
+        profiles.forEach(u => {
           if (u.uid === user.uid) return;
           if (u.expiresAt && u.expiresAt > 0 && now > u.expiresAt) return;
           // Privacy: hide users whom I have blocked, or who have blocked me
@@ -3850,13 +3857,15 @@ export default function App() {
 
         setSearchedUsers(matches);
       } catch (err) {
+        if (cancelled) return;
+        directory.current = null;
         console.warn('User search error:', err);
       } finally {
-        setIsSearchingUsers(false);
+        if (!cancelled) setIsSearchingUsers(false);
       }
     }, 200);
 
-    return () => clearTimeout(debounce);
+    return () => { cancelled = true; clearTimeout(debounce); };
   }, [searchQuery, user]);
 
   const loadActiveUsers = async () => {
@@ -3990,8 +3999,8 @@ export default function App() {
       }
 
       await auth.authStateReady();
-      if (!user.authUid || auth.currentUser?.uid !== user.authUid || !targetUser.authUid) {
-        showNotification('Both people need a current Chat120 ID to send a request.');
+      if (!user.authUid || auth.currentUser?.uid !== user.authUid) {
+        showNotification('Please sign in again to send a request.');
         return;
       }
       const chatRef = doc(db, 'chats', 'dm_' + [user.uid, targetUser.uid].sort().join('_'));

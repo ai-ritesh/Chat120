@@ -1,20 +1,21 @@
 {
-  "name": "chat-120",
+  "name": "chat120-neon",
   "private": true,
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --port=3000 --host=0.0.0.0",
-    "build": "vite build",
+    "dev": "vite --port=3100 --host=127.0.0.1",
+    "db:init": "node --env-file-if-exists=.env.local server/database.js --init-chat120",
+    "check:db": "node --env-file-if-exists=.env.local scripts/preflight.mjs",
+    "build": "node scripts/preflight.mjs && vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "node --test tests/neon.mjs tests/capacity.mjs tests/session-errors.mjs tests/browser-alerts.mjs"
   },
   "dependencies": {
-    "@google-cloud/firestore": "^9.4.1",
     "@google/genai": "^1.29.0",
     "@tailwindcss/vite": "^4.1.14",
-    "@vercel/oidc": "^6.0.5",
     "@vercel/schedules": "^0.1.0",
     "@vitejs/plugin-react": "^5.0.4",
     "clsx": "^2.1.1",
@@ -22,10 +23,11 @@
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "firebase": "^12.11.0",
-    "google-auth-library": "^11.4.1",
     "html5-qrcode": "^2.3.8",
+    "jose": "^6.3.1",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
+    "pg": "^8.23.1",
     "prismjs": "^1.30.0",
     "qrcode.react": "^4.2.0",
     "react": "^19.0.0",
@@ -37,6 +39,7 @@
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/prismjs": "^1.26.6",

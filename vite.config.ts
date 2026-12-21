@@ -1,14 +1,42 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
-import {defineConfig, loadEnv} from 'vite';
+import { defineConfig, loadEnv } from 'vite';
+import { startCleaner } from './server/local-cleaner.js';
 
-export default defineConfig(({mode}) => {
+export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, '.', '');
   return {
-    plugins: [react(), tailwindcss()],
+    plugins: [
+      react(),
+      tailwindcss(),
+      {
+        name: 'local-neon-api',
+        configureServer(server) {
+          process.env.DATABASE_URL = env.DATABASE_URL ?? '';
+          process.env.FIREBASE_PROJECT_ID = env.FIREBASE_PROJECT_ID ?? '';
+          if (env.DATABASE_URL && server.httpServer) {
+            const http = server.httpServer;
+            http.once('listening', () => startCleaner(http));
+          }
+          server.middlewares.use('/api/data', async (req, res) => {
+            const { POST } = await import('./api/data.js');
+            const chunks = [];
+            for await (const chunk of req) chunks.push(chunk);
+            const response = await POST(
+              new Request('http://localhost/api/data', {
+                method: 'POST',
+                headers: { authorization: req.headers.authorization ?? '' },
+                body: Buffer.concat(chunks),
+              }),
+            );
+            res.writeHead(response.status, Object.fromEntries(response.headers));
+            res.end(await response.text());
+          });
+        },
+      },
+    ],
     define: {
-      'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY),
       global: 'globalThis',
     },
     resolve: {
